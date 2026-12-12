@@ -5007,146 +5007,21 @@
       .case-doc-upload { flex-direction: column; align-items: stretch; }
       .case-intake-upload { grid-template-columns: 1fr; }
     }
+    .masked-input { -webkit-text-security: disc; text-security: disc; }
   </style>
 </head>
 <body>
   <a href="#mainContent" class="skip-link">Skip to main content</a>
   <div id="toastContainer" class="toast-container" aria-live="polite" aria-relevant="additions"></div>
-  <main id="loginScreen" class="login-screen" aria-labelledby="loginHeroTitle">
+  <main id="loginScreen" class="login-screen" aria-labelledby="loginTitle">
     <div class="login-shell">
-      <section class="login-hero" aria-label="ADS Complaint Analyser overview">
-        <div class="login-brand-lockup">
-          <div class="login-logo-wrap" aria-hidden="true">
-            <svg viewBox="0 0 32 32" fill="none">
-              <path d="M16 2L4 8v8c0 7.73 5.12 14.96 12 16 6.88-1.04 12-8.27 12-16V8L16 2z" fill="currentColor" fill-opacity="0.15" stroke="currentColor" stroke-width="1.5"/>
-              <circle cx="16" cy="14" r="5" stroke="currentColor" stroke-width="1.5" fill="none"/>
-              <path d="M13.5 14c0-1.38 1.12-2.5 2.5-2.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
-              <path d="M16 19v3M12 22h8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
-            </svg>
-          </div>
-          <div>
-            <p class="login-brand-title"><span class="brand-accent">ADS</span> Complaint Analyser</p>
-            <p class="login-brand-subtitle">AI-assisted policing case intelligence</p>
-          </div>
-        </div>
-
-        <div class="login-hero-copy">
-          <p class="login-eyebrow">Secure Police Operations Portal</p>
-          <h1 id="loginHeroTitle">Complaint intelligence for faster case action.</h1>
-          <p>Analyse petitions, create station-scoped cases, draft FIRs, map BNS sections, and preserve an auditable evidence trail from one protected workspace.</p>
-        </div>
-
-        <div class="login-feature-grid" aria-label="Platform capabilities">
-          <div class="login-feature">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-2.9 8.6-7 10-4.1-1.4-7-5.5-7-10V6l7-3z"/><path d="M9 12l2 2 4-5"/></svg>
-            <strong>Privacy Protected</strong>
-            <span>PII-safe AI workflows with audit-backed review.</span>
-          </div>
-          <div class="login-feature">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
-            <strong>FIR Ready</strong>
-            <span>Draft narratives, gaps, and legal section suggestions.</span>
-          </div>
-          <div class="login-feature">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17l5-5 4 4 7-8"/><path d="M14 8h6v6"/></svg>
-            <strong>Command View</strong>
-            <span>Usage, conversion, and lifecycle analytics for officers.</span>
-          </div>
-        </div>
-
-        <aside class="login-trust-panel" aria-label="Operational assurance">
-          <blockquote>“Every AI suggestion remains editable, traceable, and subject to officer review before operational use.”</blockquote>
-          <div class="login-trust-meta">
-            <span class="login-status-pill"><span class="login-status-dot" aria-hidden="true"></span> Document AI + LLM boundary enabled</span>
-            <span>Powered by ADS Softek</span>
-          </div>
-        </aside>
-      </section>
-
       <section class="login-panel" aria-labelledby="loginTitle">
-        <div class="login-panel-brand" aria-label="ADS Complaint Analyser">
-          <div class="login-logo-wrap" aria-hidden="true">
-            <svg viewBox="0 0 32 32" fill="none">
-              <path d="M16 3.5 25.5 7v6.9c0 6.4-3.9 11.4-9.5 14.6C10.4 25.3 6.5 20.3 6.5 13.9V7L16 3.5Z" stroke="currentColor" stroke-width="1.8" />
-              <path d="M12.4 14.4a3.6 3.6 0 1 0 7.2 0 3.6 3.6 0 0 0-7.2 0Z" stroke="currentColor" stroke-width="1.7" />
-              <path d="M16 10.8v7.4M12.7 21.2h6.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-            </svg>
-          </div>
-          <div>
-            <p class="login-brand-title">ADS Complaint Analyser</p>
-            <p class="login-brand-subtitle">AI-assisted policing case intelligence</p>
-          </div>
-        </div>
         <div class="login-card">
           <div class="login-card-header">
-            <span class="login-secure-badge">
-              <svg class="login-input-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 4v5c0 4.2-2.7 8-7 9-4.3-1-7-4.8-7-9V7l7-4z"/></svg>
-              Restricted access
-            </span>
-            <h2 id="loginTitle">Sign in to your workspace</h2>
-            <p>Use your authorised officer credentials. Passwords are never stored by this browser.</p>
+            <h2 id="loginTitle">ADS Complaint Analyser</h2>
+            <p id="platformSignInText" role="status" aria-live="polite">Checking your platform sign-in…</p>
           </div>
-
-          <div id="loginNotice" class="login-notice mode-hidden" role="alert" aria-live="assertive">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>
-            <span id="loginNoticeText"></span>
-          </div>
-
-          <form id="loginForm" class="login-form" novalidate>
-            <label class="text-field" for="loginUser">
-              <span class="field-label">Employee ID</span>
-              <span class="input-with-icon">
-                <svg class="login-input-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 21a8 8 0 0 0-16 0"/><circle cx="12" cy="7" r="4"/></svg>
-                <input id="loginUser" type="text" autocomplete="username" autofocus required maxlength="100" aria-describedby="loginNotice loginUserError" aria-invalid="false" placeholder="Enter employee ID" />
-              </span>
-              <span id="loginUserError" class="field-error" aria-live="polite"></span>
-            </label>
-            <label class="text-field" for="loginPassword">
-              <span class="field-label">Password</span>
-              <span class="input-with-action input-with-icon">
-                <svg class="login-input-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
-                <input id="loginPassword" type="password" autocomplete="current-password" required maxlength="128" aria-describedby="loginNotice loginPasswordError" aria-invalid="false" placeholder="Enter password" />
-                <button id="togglePasswordBtn" class="input-inline-btn" type="button" aria-label="Show password">Show</button>
-              </span>
-              <span id="loginPasswordError" class="field-error" aria-live="polite"></span>
-            </label>
-            <div class="login-row">
-              <button id="loginRemember" class="login-check" type="button" role="checkbox" aria-checked="false">
-                <span class="check-indicator" aria-hidden="true"></span>
-                <span>Remember username</span>
-              </button>
-              <button id="forgotPasswordBtn" class="login-link" type="button">Forgot password?</button>
-            </div>
-            <button id="loginBtn" class="btn btn-primary login-submit" type="submit">
-              <span class="spinner" aria-hidden="true"></span>
-              <span id="loginBtnText">Sign in</span>
-            </button>
-          </form>
-
-          <form id="forgotForm" class="login-form mode-hidden" novalidate>
-            <p>Enter your employee ID or official email. A reset request will be logged for the system administrator.</p>
-            <label class="text-field" for="forgotUser">
-              <span class="field-label">Employee ID or email</span>
-              <span class="input-with-icon">
-                <svg class="login-input-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z"/><path d="m4 7 8 6 8-6"/></svg>
-                <input id="forgotUser" type="text" autocomplete="username" maxlength="120" aria-describedby="loginNotice forgotUserError" aria-invalid="false" placeholder="name@department.gov" />
-              </span>
-              <span id="forgotUserError" class="field-error" aria-live="polite"></span>
-            </label>
-            <button id="forgotSubmitBtn" class="btn btn-primary login-submit" type="submit">Send reset request</button>
-            <button id="backToLoginBtn" class="login-link" type="button">Back to sign in</button>
-          </form>
-        </div>
-
-        <div class="login-footer">
-          <label class="login-theme-field" for="loginThemeSelect">
-            <span class="field-label">Theme</span>
-            <select id="loginThemeSelect" class="login-theme-select" autocomplete="off" aria-label="Choose login theme"></select>
-          </label>
-          <div class="login-footer-actions">
-            <button id="createAccountBtn" class="login-link" type="button">Request access</button>
-            <button id="helpCenterBtn" class="login-link" type="button">Help</button>
-          </div>
+          <button id="platformSignInBtn" class="btn btn-primary login-submit" type="button">Sign in with the platform</button>
         </div>
       </section>
     </div>
@@ -6069,7 +5944,6 @@
         </div>
         <div class="iqw-tabs" role="tablist" aria-label="Admin tabs">
           <button class="iqw-tab is-active" data-tab="adminTabUsers" role="tab" aria-selected="true" type="button">Users</button>
-          <button class="iqw-tab" data-tab="adminTabSupport" role="tab" aria-selected="false" type="button">Support Requests</button>
           <button class="iqw-tab" data-tab="adminTabAI" role="tab" aria-selected="false" type="button">AI Review</button>
           <button class="iqw-tab" data-tab="adminTabKB" role="tab" aria-selected="false" type="button">Knowledge Base</button>
           <button class="iqw-tab" data-tab="adminTabChecklist" role="tab" aria-selected="false" type="button">Petition Checklist</button>
@@ -6078,17 +5952,8 @@
           <button class="iqw-tab" data-tab="adminTabAudit" role="tab" aria-selected="false" type="button">Audit Logs</button>
         </div>
         <div id="adminTabUsers" class="iqw-tab-panel is-active" role="tabpanel">
-          <div class="form-section-gap">
-            <button id="adminCreateUserBtn" class="btn btn-primary" type="button">Create User</button>
-          </div>
+          <p class="senior-muted">Officers are platform users: accounts and roles are managed in the platform.</p>
           <div id="adminUserList" class="admin-user-list"></div>
-        </div>
-        <div id="adminTabSupport" class="iqw-tab-panel" role="tabpanel">
-          <div class="form-section-gap flex-gap-row">
-            <button id="supportRefreshBtn" class="btn btn-secondary" type="button">Refresh</button>
-            <span id="supportRequestCount" class="senior-muted"></span>
-          </div>
-          <div id="supportRequestList" class="admin-user-list"></div>
         </div>
         <div id="adminTabAI" class="iqw-tab-panel" role="tabpanel">
           <div class="form-section-gap">
@@ -6148,7 +6013,7 @@
               </div>
               <div class="kis-form-row">
                 <select id="kisProviderCredentialSelect" aria-label="KIS provider for credential"></select>
-                <input id="kisCredentialSecret" type="password" placeholder="API key" autocomplete="off" aria-label="KIS provider API key">
+                <input id="kisCredentialSecret" type="text" class="masked-input" placeholder="API key" autocomplete="off" spellcheck="false" aria-label="KIS provider API key">
                 <input id="kisCredentialExpires" type="datetime-local" aria-label="KIS credential expiry">
                 <button id="kisSaveCredentialBtn" class="btn btn-secondary" type="button">Add Credential</button>
               </div>
@@ -6281,37 +6146,6 @@
         </div>
       </div>
 
-      <!-- ── IQW: Create User Modal ── -->
-      <div id="createUserModal" class="iqw-modal" aria-hidden="true">
-        <div class="iqw-modal-card" role="dialog" aria-modal="true" aria-labelledby="cuTitleLabel" tabindex="-1">
-          <div class="iqw-modal-header">
-            <h3 id="cuTitleLabel">Create User</h3>
-            <button class="iqw-modal-close" type="button" id="cuClose" aria-label="Close">&times;</button>
-          </div>
-          <div class="iqw-modal-body">
-            <div class="form-group">
-              <label for="cuEmployeeId">Employee ID</label>
-              <input id="cuEmployeeId" type="text" placeholder="e.g. EMP001">
-            </div>
-            <div class="form-group">
-              <label for="cuFullName">Full Name</label>
-              <input id="cuFullName" type="text" placeholder="Enter full name">
-            </div>
-            <div class="form-group">
-              <label for="cuRole">Role</label>
-              <select id="cuRole"><option value="Analyst">Analyst</option><option value="Investigator">Investigator</option><option value="Supervisor">Supervisor</option><option value="System_Admin">System Admin</option></select>
-            </div>
-            <div class="form-group">
-              <label for="cuPassword">Password</label>
-              <input id="cuPassword" type="password" placeholder="Enter password">
-            </div>
-          </div>
-          <div class="iqw-modal-footer">
-            <button id="cuCancelBtn" class="btn btn-secondary" type="button">Cancel</button>
-            <button id="cuSubmitBtn" class="btn btn-primary" type="button">Create User</button>
-          </div>
-        </div>
-      </div>
     </main>
   </div>
 
@@ -7091,25 +6925,7 @@
 
     const loginScreen = document.getElementById("loginScreen");
     const appShell = document.getElementById("appShell");
-    const loginForm = document.getElementById("loginForm");
-    const loginUser = document.getElementById("loginUser");
-    const loginPassword = document.getElementById("loginPassword");
-    const loginRemember = document.getElementById("loginRemember");
-    const loginBtn = document.getElementById("loginBtn");
-    const loginBtnText = document.getElementById("loginBtnText");
-    const togglePasswordBtn = document.getElementById("togglePasswordBtn");
-    const forgotPasswordBtn = document.getElementById("forgotPasswordBtn");
-    const forgotForm = document.getElementById("forgotForm");
-    const forgotUser = document.getElementById("forgotUser");
-    const forgotSubmitBtn = document.getElementById("forgotSubmitBtn");
-    const backToLoginBtn = document.getElementById("backToLoginBtn");
-    const createAccountBtn = document.getElementById("createAccountBtn");
-    const helpCenterBtn = document.getElementById("helpCenterBtn");
-    const loginNotice = document.getElementById("loginNotice");
-    const loginNoticeText = document.getElementById("loginNoticeText");
-    const loginUserError = document.getElementById("loginUserError");
-    const loginPasswordError = document.getElementById("loginPasswordError");
-    const forgotUserError = document.getElementById("forgotUserError");
+    const platformSignInBtn = document.getElementById("platformSignInBtn");
 
     const avatarBtn = document.getElementById("avatarBtn");
     const avatarBadge = document.getElementById("avatarBadge");
@@ -7230,8 +7046,7 @@
         signed_packet_uri: "",
         correction_note: ""
       },
-      _jwtAccess: null,
-      _jwtRefresh: null,
+      _userRoles: [],
       _userRole: null,
       _userName: null,
       _notifications: [],
@@ -7274,36 +7089,6 @@
       try { localStorage.setItem(LOCALE_KEY, nextLocale); } catch (_err) {}
 
       var textBindings = [
-        [".login-brand-title", "app.name"],
-        [".login-brand-subtitle", "app.tagline"],
-        [".login-eyebrow", "login.eyebrow"],
-        ["#loginHeroTitle", "login.heroTitle"],
-        [".login-hero-copy > p:not(.login-eyebrow)", "login.heroBody"],
-        [".login-feature:nth-child(1) strong", "login.privacyTitle"],
-        [".login-feature:nth-child(1) span", "login.privacyBody"],
-        [".login-feature:nth-child(2) strong", "login.firTitle"],
-        [".login-feature:nth-child(2) span", "login.firBody"],
-        [".login-feature:nth-child(3) strong", "login.commandTitle"],
-        [".login-feature:nth-child(3) span", "login.commandBody"],
-        [".login-trust-panel blockquote", "login.trustQuote"],
-        [".login-status-pill", "login.boundary", "direct"],
-        [".login-trust-meta > span:last-child", "login.powered"],
-        [".login-secure-badge", "login.restricted", "direct"],
-        ["#loginTitle", "login.title"],
-        [".login-card-header p", "login.instructions"],
-        ["label[for='loginUser'] .field-label", "login.employeeId"],
-        ["label[for='loginPassword'] .field-label", "login.password"],
-        [".login-check span:not(.check-indicator)", "login.remember"],
-        ["#forgotPasswordBtn", "login.forgot"],
-        ["#loginBtnText", state.isLoginSubmitting ? "login.signingIn" : "login.signIn"],
-        [".login-theme-field > span", "login.theme"],
-        ["#createAccountBtn", "login.requestAccess"],
-        ["#helpCenterBtn", "login.help"],
-        ["#forgotTitle", "login.resetTitle"],
-        ["#forgotForm p", "login.resetBody"],
-        ["label[for='forgotUser'] .field-label", "login.identifier"],
-        ["#forgotSubmitBtn", "login.sendReset"],
-        ["#backToLoginBtn", "login.back"],
         ["#compareHistoryTitle", "modal.selectHistory"],
         ["#profileModalTitle", "modal.profile"],
         ["#stmTitleLabel", "modal.transitionStatus"],
@@ -7382,9 +7167,6 @@
       });
 
       [
-        ["#loginUser", "login.employeeId"],
-        ["#loginPassword", "login.password"],
-        ["#forgotUser", "login.identifier"],
         ["#caseSearchInput", "cases.search"]
       ].forEach(function(binding) {
         var el = document.querySelector(binding[0]);
@@ -7930,9 +7712,6 @@
       if (typeof payload.previewCollapsed === "boolean") {
         state.previewCollapsed = payload.previewCollapsed;
       }
-      if (typeof payload.rememberUser === "boolean") {
-        setLoginRememberState(payload.rememberUser);
-      }
       if (payload.locale && TRANSLATIONS[payload.locale]) {
         state.locale = payload.locale;
       }
@@ -7941,85 +7720,15 @@
       updateParseActionStates();
     }
 
-    function setLoginFieldsInvalid(isInvalid) {
-      const invalid = Boolean(isInvalid);
-      loginUser.setAttribute("aria-invalid", String(invalid));
-      loginPassword.setAttribute("aria-invalid", String(invalid));
-    }
-
-    function setLoginRememberState(isChecked) {
-      state.rememberUser = Boolean(isChecked);
-      loginRemember.setAttribute("aria-checked", String(state.rememberUser));
-      loginRemember.classList.toggle("is-checked", state.rememberUser);
-    }
-
-    function setLoginMessage(message, kind) {
-      const text = message || "";
-      const messageKind = kind || "error";
-      loginNoticeText.textContent = text;
-      loginNotice.classList.toggle("mode-hidden", !text);
-      loginNotice.classList.toggle("is-error", Boolean(text) && messageKind === "error");
-      loginNotice.classList.toggle("is-success", Boolean(text) && messageKind === "success");
-      setLoginFieldsInvalid(Boolean(text) && messageKind === "error");
-      persistUiState();
+    function setLoginMessage(message) {
+      // IQW has no sign-in form (ADR-006 OD-1); messages for a signed-out user go to the toast area.
+      if (message) showToast(message, "info");
     }
 
     function setFieldError(element, message) {
       if (element) {
         element.textContent = message || "";
       }
-    }
-
-    function setLoginLoading(isLoading) {
-      state.isLoginSubmitting = Boolean(isLoading);
-      loginBtn.classList.toggle("is-loading", state.isLoginSubmitting);
-      loginBtn.setAttribute("aria-busy", String(state.isLoginSubmitting));
-      loginBtnText.textContent = state.isLoginSubmitting ? t("login.signingIn") : t("login.signIn");
-      updateLoginActionState();
-    }
-
-    function updateLoginActionState() {
-      const hasUser = (loginUser.value || "").trim().length > 0;
-      const hasPassword = (loginPassword.value || "").trim().length > 0;
-      loginBtn.disabled = state.isLoginSubmitting || !hasUser || !hasPassword;
-      loginBtn.setAttribute("aria-disabled", String(loginBtn.disabled));
-    }
-
-    function syncLoginActionState() {
-      setLoginMessage("");
-      setFieldError(loginUserError, "");
-      setFieldError(loginPasswordError, "");
-      updateLoginActionState();
-      persistUiState();
-    }
-
-    function loadRememberedUser() {
-      let rememberedUser = "";
-      try {
-        rememberedUser = localStorage.getItem(LOGIN_REMEMBERED_USER_KEY) || "";
-      } catch (_err) {
-        rememberedUser = "";
-      }
-      if (rememberedUser) {
-        loginUser.value = rememberedUser;
-        setLoginRememberState(true);
-      } else {
-        setLoginRememberState(false);
-      }
-      updateLoginActionState();
-    }
-
-    function saveRememberedUser(userValue, rememberUser) {
-      try {
-        if (rememberUser) {
-          localStorage.setItem(LOGIN_REMEMBERED_USER_KEY, userValue);
-        } else {
-          localStorage.removeItem(LOGIN_REMEMBERED_USER_KEY);
-        }
-      } catch (_err) {
-        // Ignore browser storage restrictions when local storage is unavailable.
-      }
-      persistUiState();
     }
 
     function updateConnectivityUI() {
@@ -8143,99 +7852,6 @@
       renderOfflineUploadQueue();
     }
 
-    function togglePasswordVisibility() {
-      const showing = loginPassword.type === "text";
-      loginPassword.type = showing ? "password" : "text";
-      togglePasswordBtn.textContent = showing ? "Show" : "Hide";
-      togglePasswordBtn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
-      loginPassword.focus();
-    }
-
-    function showForgotPasswordMode(isVisible) {
-      state.forgotPasswordMode = Boolean(isVisible);
-      loginForm.classList.toggle("mode-hidden", state.forgotPasswordMode);
-      forgotForm.classList.toggle("mode-hidden", !state.forgotPasswordMode);
-      setLoginMessage("");
-      setFieldError(forgotUserError, "");
-      forgotUser.setAttribute("aria-invalid", "false");
-      if (state.forgotPasswordMode) {
-        forgotUser.value = (loginUser.value || "").trim();
-        forgotUser.focus();
-      } else {
-        loginPassword.value = "";
-        updateLoginActionState();
-        loginUser.focus();
-      }
-      persistUiState();
-    }
-
-    function handleForgotPassword() {
-      showForgotPasswordMode(true);
-    }
-
-    async function submitAuthSupportRequest(requestType, userIdentifier, message) {
-      var response = await fetchWithApiFallback("api/auth/support-request", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          request_type: requestType,
-          user_identifier: userIdentifier,
-          message: message || ""
-        })
-      });
-      var data = await readJsonSafe(response);
-      if (!response.ok) {
-        throw new Error(apiErrorMessage(data, "Could not record support request."));
-      }
-      return data || {};
-    }
-
-    async function handleForgotSubmit(event) {
-      event.preventDefault();
-      var value = (forgotUser.value || "").trim();
-      if (!value) {
-        forgotUser.setAttribute("aria-invalid", "true");
-        setFieldError(forgotUserError, "Enter your employee ID or official email.");
-        setLoginMessage(t("toast.resetMissing"), "error");
-        forgotUser.focus();
-        return;
-      }
-      forgotUser.setAttribute("aria-invalid", "false");
-      setFieldError(forgotUserError, "");
-      forgotSubmitBtn.disabled = true;
-      try {
-        var data = await submitAuthSupportRequest("password_reset", value, "Login page password reset request");
-        setLoginMessage(t("toast.resetSuccess") + (data.ticket_id ? " Ticket: " + data.ticket_id + "." : ""), "success");
-      } catch (err) {
-        setLoginMessage(err && err.message ? err.message : "Could not record support request.", "error");
-      } finally {
-        forgotSubmitBtn.disabled = false;
-      }
-    }
-
-    async function handleCreateAccount() {
-      var value = (loginUser.value || forgotUser.value || "").trim();
-      if (!value) {
-        setFieldError(loginUserError, "Enter your employee ID before requesting access.");
-        setLoginMessage("Enter your employee ID before requesting access.", "error");
-        loginUser.focus();
-        return;
-      }
-      createAccountBtn.disabled = true;
-      try {
-        var data = await submitAuthSupportRequest("access_request", value, "Login page access request");
-        setLoginMessage(t("toast.accessSuccess") + (data.ticket_id ? " Ticket: " + data.ticket_id + "." : ""), "success");
-      } catch (err) {
-        setLoginMessage(err && err.message ? err.message : "Could not record access request.", "error");
-      } finally {
-        createAccountBtn.disabled = false;
-      }
-    }
-
-    function handleHelpCenter() {
-      setLoginMessage(t("toast.help"), "success");
-    }
-
     function clearWorkspaceState() {
       closeUserMenu();
       closeProfileModal();
@@ -8281,13 +7897,11 @@
       history.replaceState({ view: "documents-list" }, "", "#documents-list");
     }
 
-    function handleAuthRequired(message) {
+    function handleAuthRequired(_message) {
       state._loggedInUserId = null;
       updateAvatarDisplay();
-      setAppAuthenticated(false, { suppressToast: true, forceClear: true });
-      setLoginMessage(message || AUTH_REQUIRED_MESSAGE);
-      loginPassword.value = "";
-      updateLoginActionState();
+      setAppAuthenticated(false, { suppressToast: true, suppressFocus: true, forceClear: true });
+      redirectToPlatformLogin();
     }
 
     async function readJsonSafe(response) {
@@ -8313,8 +7927,6 @@
       loginScreen.classList.toggle("mode-hidden", nextAuthenticated);
       appShell.classList.toggle("mode-hidden", !nextAuthenticated);
       if (nextAuthenticated) {
-        setLoginMessage("");
-        updateLoginActionState();
         syncSettingsUI();
         if ((authChanged || opts.forceToast) && !opts.suppressToast) {
           showToast("Signed in successfully.", "success");
@@ -8325,138 +7937,35 @@
         if (authChanged || opts.forceClear) {
           clearWorkspaceState();
         }
-        if (!opts.suppressFocus) {
-          loginUser.focus();
+        if (!opts.suppressFocus && platformSignInBtn) {
+          platformSignInBtn.focus();
         }
       }
       persistUiState();
     }
 
     async function restoreAuthSession() {
-      // Try JWT refresh first
+      // The platform access cookie (pp_at_iqw) is the only session; /auth/me reports who it belongs to.
       try {
-        var jwtOk = await refreshAccessToken();
-        if (jwtOk) {
-          var meResp = await fetchV1("auth/me");
-          if (meResp.ok) {
-            var meData = await meResp.json();
-            state._loggedInUserId = meData.employee_id || meData.name || "Operator";
-            state._userRole = meData.role || null;
-            state._userName = meData.name || state._loggedInUserId;
-            updateAdminNavVisibility();
-            updateAvatarDisplay();
-            setAppAuthenticated(true, { suppressToast: true, suppressFocus: true });
-            startNotificationPolling();
-            return;
-          }
-        }
-      } catch (_jwtErr) {}
-
-      // Fall back to session auth
-      try {
-        const response = await fetchWithApiFallback("api/auth/session");
-        const data = await readJsonSafe(response);
-        if (response.ok && data && data.authenticated) {
-          state._loggedInUserId = data.user || "Operator";
+        var meResp = await fetchV1("auth/me");
+        if (meResp.ok) {
+          var meData = await meResp.json();
+          state._loggedInUserId = meData.username || meData.employee_id || meData.name || "Officer";
+          state._userRole = meData.role || null;
+          state._userRoles = Array.isArray(meData.roles) ? meData.roles : [];
+          state._userName = meData.name || state._loggedInUserId;
+          updateAdminNavVisibility();
           updateAvatarDisplay();
           setAppAuthenticated(true, { suppressToast: true, suppressFocus: true });
+          startNotificationPolling();
           return;
         }
       } catch (_err) {}
       state._loggedInUserId = null;
       updateAvatarDisplay();
       setAppAuthenticated(false, { suppressToast: true, suppressFocus: true, forceClear: true });
-    }
-
-    async function handleLoginSubmit(event) {
-      event.preventDefault();
-      updateLoginActionState();
-      const userValue = (loginUser.value || "").trim();
-      const passwordValue = loginPassword.value || "";
-      setFieldError(loginUserError, "");
-      setFieldError(loginPasswordError, "");
-      if (!userValue || !passwordValue) {
-        if (!userValue) {
-          setFieldError(loginUserError, "Employee ID is required.");
-          loginUser.setAttribute("aria-invalid", "true");
-        }
-        if (!passwordValue) {
-          setFieldError(loginPasswordError, "Password is required.");
-          loginPassword.setAttribute("aria-invalid", "true");
-        }
-        setLoginMessage("Enter both employee ID and password.");
-        if (!userValue) {
-          loginUser.focus();
-        } else {
-          loginPassword.focus();
-        }
-        return;
-      }
-      const rememberChecked = Boolean(state.rememberUser);
-      try {
-        setLoginLoading(true);
-        const response = await fetchWithApiFallback("api/auth/login", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            username: userValue,
-            password: passwordValue
-          })
-        });
-        const data = await readJsonSafe(response);
-        if (!response.ok) {
-          const detail = data && data.detail ? data.detail : "Sign-in failed.";
-          throw new Error(typeof detail === "string" ? detail : "Sign-in failed.");
-        }
-
-        saveRememberedUser(userValue, rememberChecked);
-        state._loggedInUserId = data && data.user ? data.user : userValue;
-
-        // Also obtain JWT tokens for /api/v1/ endpoints
-        try {
-          var jwtResp = await fetch("/api/v1/auth/login", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ employee_id: userValue, password: passwordValue })
-          });
-          if (jwtResp.ok) {
-            var jwtData = await jwtResp.json();
-            storeTokens(jwtData.access_token, jwtData.refresh_token);
-            if (jwtData.user) {
-              state._userRole = jwtData.user.role || null;
-              state._userName = jwtData.user.full_name || jwtData.user.name || userValue;
-            }
-            updateAdminNavVisibility();
-            startNotificationPolling();
-          }
-        } catch (_jwtErr) { /* JWT login optional; session auth is primary */ }
-
-        updateAvatarDisplay();
-        setAppAuthenticated(true);
-        setStatus("Login successful.", "success");
-        loginForm.reset();
-        loginPassword.type = "password";
-        togglePasswordBtn.textContent = "Show";
-        togglePasswordBtn.setAttribute("aria-label", "Show password");
-        if (rememberChecked) {
-          loginUser.value = userValue;
-          setLoginRememberState(true);
-        } else {
-          setLoginRememberState(false);
-        }
-        updateLoginActionState();
-        fileInput.focus();
-      } catch (err) {
-        const message = err && err.message ? err.message : "Invalid username or password.";
-        setLoginMessage(message);
-        setFieldError(loginPasswordError, "Check the password and try again.");
-        loginPassword.focus();
-        loginPassword.select();
-      } finally {
-        setLoginLoading(false);
-      }
+      var signInText = document.getElementById("platformSignInText");
+      if (signInText) signInText.textContent = "Sign in through the platform to use the Complaint Analyser.";
     }
 
     function getFullscreenTargetById(targetId) {
@@ -9638,132 +9147,69 @@
       URL.revokeObjectURL(downloadUrl);
     }
 
-    function buildApiUrlCandidates(endpointPath) {
-      const cleanEndpoint = String(endpointPath || "")
-        .replace(/^\/+/, "")
-        .replace(/\/+/g, "/");
-      if (!cleanEndpoint) {
-        return ["/"];
+    // ADR-006 D-P6-3: the UI lives under /iqw/ behind the platform edge, which forwards /api/iqw/* to this service's
+    // /api/*. IQW signs nobody in: the platform sets the pp_at_iqw cookie; on a 401 the UI refreshes it once through
+    // POST /api/v1/platform/auth/token and otherwise sends the browser to the platform sign-in (D-P1-3).
+    const IQW_BASE_PATH = "/iqw/";
+    const IQW_API_ROOT = "/api/iqw/";
+    const PLATFORM_AUDIENCE = "iqw";
+
+    function iqwApiUrl(endpointPath) {
+      var clean = String(endpointPath || "").replace(/^\/+/, "").replace(/\/+/g, "/");
+      if (clean.indexOf("api/") === 0) clean = clean.slice(4);
+      return IQW_API_ROOT + clean;
+    }
+
+    function redirectToPlatformLogin() {
+      var here = window.location.href;
+      if (window.location.pathname.indexOf(IQW_BASE_PATH) !== 0) {
+        here = window.location.origin + IQW_BASE_PATH + window.location.search + window.location.hash;
       }
+      var params = new URLSearchParams();
+      params.set("return_to", here);
+      params.set("audience", PLATFORM_AUDIENCE);
+      window.location.assign("/login?" + params.toString());
+    }
 
-      const locationPath = String(window.location.pathname || "/");
-      const basePath = locationPath.endsWith("/")
-        ? locationPath
-        : (locationPath.slice(0, locationPath.lastIndexOf("/") + 1) || "/");
-      const baseSegments = basePath
-        .split("/")
-        .filter(Boolean);
+    var platformRefreshInFlight = null;
+    function refreshPlatformToken() {
+      if (platformRefreshInFlight) return platformRefreshInFlight;
+      platformRefreshInFlight = fetch("/api/v1/platform/auth/token", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify({ audience: PLATFORM_AUDIENCE })
+      }).then(function(resp) { return resp.ok; }, function() { return false; })
+        .finally(function() { platformRefreshInFlight = null; });
+      return platformRefreshInFlight;
+    }
 
-      const prefixes = [];
-      for (let index = baseSegments.length; index >= 0; index -= 1) {
-        const joined = "/" + baseSegments.slice(0, index).join("/");
-        prefixes.push(joined === "/" ? "" : joined);
+    async function iqwFetch(url, options) {
+      var opts = Object.assign({ credentials: "same-origin" }, options || {});
+      var resp = await fetch(url, opts);
+      if (resp.status !== 401) return resp;
+      if (await refreshPlatformToken()) {
+        resp = await fetch(url, opts);
+        if (resp.status !== 401) return resp;
       }
-
-      const endpointVariants = [cleanEndpoint];
-      if (cleanEndpoint.startsWith("api/")) {
-        endpointVariants.push(cleanEndpoint.slice(4));
-      } else {
-        endpointVariants.push("api/" + cleanEndpoint);
-      }
-
-      const candidates = [];
-      prefixes.forEach((prefix) => {
-        endpointVariants.forEach((variant) => {
-          if (!variant) {
-            return;
-          }
-          candidates.push((prefix || "") + "/" + variant);
-        });
-      });
-
-      return Array.from(new Set(candidates));
+      redirectToPlatformLogin();
+      return resp;
     }
 
     async function fetchWithApiFallback(endpointPath, options) {
-      const candidates = buildApiUrlCandidates(endpointPath);
-      let lastResponse = null;
-      let lastError = null;
-
-      for (let index = 0; index < candidates.length; index += 1) {
-        const url = candidates[index];
-        try {
-          const response = await fetch(url, options);
-          if (response.status !== 404) {
-            return response;
-          }
-          lastResponse = response;
-        } catch (err) {
-          lastError = err;
-        }
-      }
-
-      if (lastError) {
-        throw lastError;
-      }
-      if (lastResponse) {
-        return lastResponse;
-      }
-      throw new Error("No reachable API endpoint found.");
-    }
-
-    /* ── IQW: JWT Token Management ── */
-
-    function storeTokens(access, refresh) {
-      state._jwtAccess = access;
-      if (refresh) {
-        state._jwtRefresh = refresh;
-      }
-    }
-
-    function clearTokens() {
-      state._jwtAccess = null;
-      state._jwtRefresh = null;
-      state._userRole = null;
-      state._userName = null;
-    }
-
-    async function refreshAccessToken() {
-      var rt = state._jwtRefresh || null;
-      if (!rt) return false;
-      try {
-        var resp = await fetch("/api/v1/auth/refresh", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ refresh_token: rt })
-        });
-        if (!resp.ok) { clearTokens(); return false; }
-        var data = await resp.json();
-        state._jwtAccess = data.access_token;
-        return true;
-      } catch (_e) {
-        clearTokens();
-        return false;
-      }
+      return iqwFetch(iqwApiUrl(endpointPath), options);
     }
 
     async function fetchV1(path, options) {
       var opts = Object.assign({}, options || {});
       opts.headers = Object.assign({}, opts.headers || {});
-      if (state._jwtAccess) {
-        opts.headers["Authorization"] = "Bearer " + state._jwtAccess;
-      }
       if (!opts.headers["Content-Type"] && !(opts.body instanceof FormData)) {
         opts.headers["Content-Type"] = "application/json";
       }
       if (opts.body instanceof FormData) {
         delete opts.headers["Content-Type"];
       }
-      var url = "/api/v1/" + path;
-      var resp = await fetch(url, opts);
-      if (resp.status === 401 && state._jwtAccess) {
-        var refreshed = await refreshAccessToken();
-        if (refreshed) {
-          opts.headers["Authorization"] = "Bearer " + state._jwtAccess;
-          resp = await fetch(url, opts);
-        }
-      }
-      return resp;
+      return iqwFetch(IQW_API_ROOT + "v1/" + String(path || "").replace(/^\/+/, ""), opts);
     }
 
     function formatCellValue(value) {
@@ -11365,13 +10811,13 @@
       }
       var formData = new FormData();
       formData.append("file", file);
-      var parseUrl = "api/parse/stream";
+      var parseUrl = iqwApiUrl("parse/stream");
       var qp = [];
       if (state._parseForCaseId) qp.push("case_id=" + encodeURIComponent(state._parseForCaseId));
       if (state._parseForDocId) qp.push("case_document_id=" + encodeURIComponent(state._parseForDocId));
       if (state._parseForDocType) qp.push("document_type=" + encodeURIComponent(state._parseForDocType));
       if (qp.length) parseUrl += "?" + qp.join("&");
-      var response = await fetch(parseUrl, {
+      var response = await iqwFetch(parseUrl, {
         method: "POST",
         body: formData
       });
@@ -11740,7 +11186,7 @@
         renderDocumentList();
         // Show stored file from server — detect type for correct preview
         if (state.previewUrl) { URL.revokeObjectURL(state.previewUrl); state.previewUrl = null; }
-        var fileUrl = "api/history/" + encodeURIComponent(id) + "/file";
+        var fileUrl = iqwApiUrl("history/" + encodeURIComponent(id) + "/file");
         previewSplitContainer.classList.remove("mode-hidden");
         pdfPlaceholder.style.display = "none";
         if (isImageFile(entry.fileName)) {
@@ -11943,7 +11389,6 @@
         }
         document.getElementById("adminView").classList.add("is-active");
         loadAdminUsers();
-        loadSupportRequests();
         loadKisAdmin();
         loadAuditLogs();
       } else if (view === "not-found") {
@@ -12565,7 +12010,7 @@
       // Settings values
       settingDefaultView.value = appSettings.defaultView;
       settingAutoParse.setAttribute("aria-checked", String(appSettings.autoParse));
-      settingRememberMe.textContent = state.rememberUser ? "On" : "Off";
+      settingRememberMe.textContent = "Platform";
 
       // Fetch parser info from health
       fetchWithApiFallback("api/health").then(function(resp) {
@@ -12617,16 +12062,12 @@
     async function handleLogout() {
       closeUserMenu();
       stopNotificationPolling();
-      try {
-        await fetchV1("auth/logout", { method: "POST" }).catch(function(){});
-        await fetchWithApiFallback("api/auth/logout", { method: "POST" });
-      } catch (_err) {}
-      clearTokens();
       state._loggedInUserId = null;
       updateAvatarDisplay();
       setStatus("", "info");
-      setAppAuthenticated(false, { suppressToast: true, forceClear: true });
-      setLoginMessage("Signed out.", "success");
+      setAppAuthenticated(false, { suppressToast: true, suppressFocus: true, forceClear: true });
+      // Sign-out is the platform's (ADR-006 OD-1): return to the platform shell, which signs the officer out.
+      window.location.assign("/");
     }
 
     // Event wiring
@@ -12668,15 +12109,12 @@
     initTheme();
     renderThemeOptions();
     updateParseActionStates();
-    setLoginRememberState(false);
-    loadRememberedUser();
     restorePersistedState();
     try {
       var savedLocale = localStorage.getItem(LOCALE_KEY);
       if (savedLocale && TRANSLATIONS[savedLocale]) state.locale = savedLocale;
     } catch (_err) {}
     applyLocale(state.locale);
-    updateLoginActionState();
     updateConnectivityUI();
     statePersistenceReady = true;
     persistUiState();
@@ -12697,33 +12135,9 @@
       mediaQuery.addListener(handleThemePreferenceChange);
     }
 
-    loginForm.addEventListener("submit", handleLoginSubmit);
-    ["input", "change", "keyup", "blur"].forEach((eventName) => {
-      loginUser.addEventListener(eventName, syncLoginActionState);
-      loginPassword.addEventListener(eventName, syncLoginActionState);
-    });
-    loginRemember.addEventListener("click", () => {
-      setLoginRememberState(!state.rememberUser);
-      persistUiState();
-    });
-    window.addEventListener("pageshow", updateLoginActionState);
-    window.addEventListener("focus", updateLoginActionState);
-    requestAnimationFrame(updateLoginActionState);
-    window.setTimeout(updateLoginActionState, 150);
-    window.setTimeout(updateLoginActionState, 600);
-    togglePasswordBtn.addEventListener("click", togglePasswordVisibility);
-    forgotPasswordBtn.addEventListener("click", handleForgotPassword);
-    forgotForm.addEventListener("submit", handleForgotSubmit);
-    forgotUser.addEventListener("input", function() {
-      forgotUser.setAttribute("aria-invalid", "false");
-      setFieldError(forgotUserError, "");
-      setLoginMessage("");
-    });
-    backToLoginBtn.addEventListener("click", function() {
-      showForgotPasswordMode(false);
-    });
-    createAccountBtn.addEventListener("click", handleCreateAccount);
-    helpCenterBtn.addEventListener("click", handleHelpCenter);
+    if (platformSignInBtn) {
+      platformSignInBtn.addEventListener("click", redirectToPlatformLogin);
+    }
     if (settingLocale) {
       settingLocale.addEventListener("change", function() {
         applyLocale(settingLocale.value);
@@ -12936,7 +12350,7 @@
     }
 
     async function loadNotifications() {
-      if (!state._jwtAccess) return;
+      if (!state.isAuthenticated) return;
       try {
         var resp = await fetchV1("notifications/");
         if (!resp.ok) return;
@@ -13027,7 +12441,7 @@
     document.getElementById("navDocGenBtn").addEventListener("click", function() { navigateTo("doc-generation"); });
     document.getElementById("navKnowledgeBtn").addEventListener("click", function() { navigateTo("knowledge-search"); });
     document.getElementById("navSeniorDashboardBtn").addEventListener("click", function() { navigateTo("senior-dashboard"); });
-    document.getElementById("navAdminBtn").addEventListener("click", function() { navigateTo("admin"); loadAdminUsers(); loadSupportRequests(); loadAIReviewQueue(); loadChecklistQuestions(); loadKisAdmin(); loadAnalyticsSummary(); });
+    document.getElementById("navAdminBtn").addEventListener("click", function() { navigateTo("admin"); loadAdminUsers(); loadAIReviewQueue(); loadChecklistQuestions(); loadKisAdmin(); loadAnalyticsSummary(); });
     document.getElementById("notFoundDocumentsBtn").addEventListener("click", function() { navigateTo("documents-list"); });
     document.getElementById("notFoundCasesBtn").addEventListener("click", function() { navigateTo("cases"); });
     document.getElementById("notFoundDashboardBtn").addEventListener("click", function() { navigateTo("senior-dashboard"); });
@@ -13054,7 +12468,6 @@
           if (targetId === "caseTabTasks" && state._currentCaseId) loadCaseTasks();
           if (targetId === "caseTabPlan" && state._currentCaseId) loadInvestigationPlan();
           if (targetId === "caseTabReadiness" && state._currentCaseId) loadCaseReadiness();
-          if (targetId === "adminTabSupport") loadSupportRequests();
           if (targetId === "adminTabAI") loadAIReviewQueue();
           if (targetId === "adminTabChecklist") loadChecklistQuestions();
           if (targetId === "adminTabKIS") loadKisAdmin();
@@ -14917,90 +14330,6 @@
       }
     }
 
-    function formatSupportRequestType(value) {
-      var type = String(value || "").replace(/_/g, " ");
-      return type ? type.replace(/\b\w/g, function(ch) { return ch.toUpperCase(); }) : "-";
-    }
-
-    function formatSupportRequestDate(value) {
-      if (!value) return "-";
-      var date = new Date(value);
-      return isNaN(date.getTime()) ? String(value) : date.toLocaleString();
-    }
-
-    async function updateSupportRequestStatus(ticketId, status) {
-      if (!ticketId) return;
-      try {
-        var resp = await fetchWithApiFallback("api/auth/support-requests/" + encodeURIComponent(ticketId), {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ status: status })
-        });
-        var data = await readJsonSafe(resp);
-        if (!resp.ok) {
-          showToast(apiErrorMessage(data, "Failed to update support request."), "error");
-          return;
-        }
-        showToast("Support request updated.", "success");
-        loadSupportRequests();
-      } catch (_e) {
-        showToast("Failed to update support request.", "error");
-      }
-    }
-
-    async function loadSupportRequests() {
-      var container = document.getElementById("supportRequestList");
-      var count = document.getElementById("supportRequestCount");
-      if (!container) return;
-      container.innerHTML = '<div class="notif-empty">' + escapeHtml(t("common.loading")) + '</div>';
-      if (count) count.textContent = "";
-      try {
-        var resp = await fetchWithApiFallback("api/auth/support-requests");
-        var data = await readJsonSafe(resp);
-        if (!resp.ok) {
-          container.innerHTML = '<div class="notif-empty">Failed to load support requests.</div>';
-          return;
-        }
-        var items = (data && data.items) || [];
-        if (count) count.textContent = items.length + " request(s)";
-        if (!items.length) {
-          container.innerHTML = '<div class="notif-empty">No support requests.</div>';
-          return;
-        }
-        container.innerHTML = items.map(function(item) {
-          var status = item.status || "open";
-          var statusClass = status === "resolved" || status === "dismissed" ? "status-badge--closed" : "status-badge--open";
-          var isClosed = status === "resolved" || status === "dismissed";
-          return '<div class="admin-user-row support-request-row">' +
-            '<div class="admin-user-row-name">' +
-              '<strong>' + escapeHtml(formatSupportRequestType(item.request_type)) + '</strong>' +
-              '<div class="support-request-meta">' +
-                '<span class="admin-user-row-id">' + escapeHtml(item.id || "-") + '</span>' +
-                '<span class="admin-user-row-id">' + escapeHtml(item.user_identifier || "-") + '</span>' +
-                '<span class="admin-user-row-id">' + escapeHtml(formatSupportRequestDate(item.created_at)) + '</span>' +
-                (item.persistence === "memory_fallback" ? '<span class="severity-badge severity-badge--medium">Memory fallback</span>' : '') +
-              '</div>' +
-            '</div>' +
-            '<span class="status-badge ' + statusClass + '">' + escapeHtml(status) + '</span>' +
-            '<div class="support-request-actions">' +
-              (!isClosed ? '<button class="btn btn-secondary btn-tiny" type="button" data-support-status="in_review" data-ticket-id="' + escapeHtml(item.id || "") + '">Review</button>' : '') +
-              (!isClosed ? '<button class="btn btn-primary btn-tiny" type="button" data-support-status="resolved" data-ticket-id="' + escapeHtml(item.id || "") + '">Resolve</button>' : '') +
-            '</div>' +
-            (item.message ? '<div class="support-request-message">' + escapeHtml(item.message) + '</div>' : '') +
-          '</div>';
-        }).join("");
-      } catch (_e) {
-        container.innerHTML = '<div class="notif-empty">Error loading support requests.</div>';
-      }
-    }
-
-    document.getElementById("supportRefreshBtn").addEventListener("click", loadSupportRequests);
-    document.getElementById("supportRequestList").addEventListener("click", function(event) {
-      var btn = event.target.closest("[data-support-status][data-ticket-id]");
-      if (!btn) return;
-      updateSupportRequestStatus(btn.getAttribute("data-ticket-id"), btn.getAttribute("data-support-status"));
-    });
-
     async function loadAIReviewQueue() {
       var container = document.getElementById("aiReviewQueue");
       if (!container) return;
@@ -15857,7 +15186,7 @@
 
     async function loadSeniorDashboard() {
       if (!document.getElementById("seniorDashboardView")) return;
-      if (!state._jwtAccess) {
+      if (!state.isAuthenticated) {
         showToast("Sign in with API access to view the dashboard.", "warning");
         return;
       }
@@ -16314,43 +15643,6 @@
       }
     });
 
-    /* ── Create User Modal ── */
-    var cuModal = document.getElementById("createUserModal");
-    document.getElementById("adminCreateUserBtn").addEventListener("click", function() { openManagedModal(cuModal, document.getElementById("cuEmployeeId")); });
-    document.getElementById("cuClose").addEventListener("click", function() { closeManagedModal(cuModal); });
-    document.getElementById("cuCancelBtn").addEventListener("click", function() { closeManagedModal(cuModal); });
-    cuModal.addEventListener("click", function(e) { if (e.target === cuModal) closeManagedModal(cuModal); });
-
-    document.getElementById("cuSubmitBtn").addEventListener("click", async function() {
-      var empId = document.getElementById("cuEmployeeId").value.trim();
-      var fullName = document.getElementById("cuFullName").value.trim();
-      var role = document.getElementById("cuRole").value;
-      var password = document.getElementById("cuPassword").value;
-      if (!empId || !fullName || !password) {
-        showToast("All fields required.", "warning");
-        return;
-      }
-      try {
-        var resp = await fetchV1("admin/users", {
-          method: "POST",
-          body: JSON.stringify({ employee_id: empId, full_name: fullName, role: role, password: password })
-        });
-        if (resp.ok) {
-          showToast("User created.", "success");
-          closeManagedModal(cuModal, { restoreFocus: false });
-          document.getElementById("cuEmployeeId").value = "";
-          document.getElementById("cuFullName").value = "";
-          document.getElementById("cuPassword").value = "";
-          loadAdminUsers();
-        } else {
-          var err = await resp.json().catch(function() { return {}; });
-          showToast((err.error && err.error.message) || "Failed to create user.", "error");
-        }
-      } catch (_e) {
-        showToast("Error creating user.", "error");
-      }
-    });
-
     var checklistSaveBtn = document.getElementById("checklistSaveBtn");
     if (checklistSaveBtn) checklistSaveBtn.addEventListener("click", saveChecklistQuestion);
     var checklistResetBtn = document.getElementById("checklistResetBtn");
@@ -16422,7 +15714,6 @@
       if (e.key === "Escape") {
         if (caseFormModal.classList.contains("is-visible")) { closeCaseForm(); e.preventDefault(); return; }
         if (stmModal.classList.contains("is-visible")) { closeManagedModal(stmModal); e.preventDefault(); return; }
-        if (cuModal.classList.contains("is-visible")) { closeManagedModal(cuModal); e.preventDefault(); return; }
         if (notifDropdown.classList.contains("is-open")) { notifDropdown.classList.remove("is-open"); notifBellBtn.setAttribute("aria-expanded", "false"); e.preventDefault(); return; }
       }
     });

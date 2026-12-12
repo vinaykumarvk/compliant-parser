@@ -20,6 +20,10 @@ data:
   IQW_JOB_BACKEND: redis
   PGVECTOR_ENABLED: "true"
   EXTERNAL_AI_API_APPROVED: "false"
+  # Sign-in is the platform's (ADR-006 OD-1): IQW verifies the platform access token against its JWKS.
+  PLATFORM_TOKEN_JWKS_URL: https://platform.example.invalid/.well-known/jwks.json
+  PLATFORM_TOKEN_ISSUER: platform-api
+  PLATFORM_TOKEN_AUDIENCE: iqw
 ---
 apiVersion: v1
 kind: Secret
@@ -28,8 +32,7 @@ metadata:
   namespace: iqw
 type: Opaque
 stringData:
-  APP_ADMIN_USERNAME: operator
-  APP_ADMIN_PASSWORD: replace-me
+  # Legacy PII encryption key sources (privacy.py); set IQW_PII_ENCRYPTION_KEY to the same value before removing.
   APP_SESSION_SECRET: replace-with-32-plus-random-bytes
   JWT_SECRET_KEY: replace-with-separate-32-plus-random-bytes
   DATABASE_URL: postgresql+asyncpg://iqw:replace-me@postgres-rw.iqw.svc.cluster.local:5432/iqw

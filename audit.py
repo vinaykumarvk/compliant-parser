@@ -10,7 +10,6 @@ import uuid as _uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-import jwt
 import sqlalchemy as sa
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -210,19 +209,12 @@ def _extract_entity(path: str) -> tuple[str, Optional[str]]:
     return "unknown", None
 
 
-def _decode_user_id_from_jwt(auth_header: Optional[str]) -> Optional[str]:
-    """Best-effort JWT decode — returns ``None`` on any failure."""
-    if not auth_header or not auth_header.startswith("Bearer "):
-        return None
-    token = auth_header[7:]
-    try:
-        # Import project JWT settings so the middleware uses the same key.
-        from auth import JWT_ALGORITHM, JWT_SECRET_KEY
-
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
-        return payload.get("sub")
-    except Exception:
-        return None
+def _principal_user_id(request: Request) -> Optional[str]:
+    """The local profile id of the verified platform caller, set by platform_token on this request."""
+    principal = getattr(request.state, "platform_principal", None)
+    if isinstance(principal, dict):
+        return principal.get("sub")
+    return None
 
 
 def _redacted_session_id(request_id: str, supplied_session_id: Optional[str], session_cookie: Optional[str]) -> str:
@@ -266,7 +258,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
         if action is None:
             return response
 
-        user_id = _decode_user_id_from_jwt(request.headers.get("Authorization"))
+        user_id = _principal_user_id(request)
         entity_type, entity_id = _extract_entity(request.url.path)
         ip_address = request.client.host if request.client else None
         session_id = _redacted_session_id(

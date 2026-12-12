@@ -576,6 +576,29 @@ async def _migration_section_recommendation_enhanced_fields(conn: AsyncConnectio
     await _add_column_if_missing(conn, "section_recommendations", "ingredient_mapping", "ingredient_mapping JSON")
 
 
+
+async def _migration_platform_profiles(conn: AsyncConnection) -> None:
+    """ADR-006 P6-03 (OD-1, D-P6-3): IQW signs nobody in. Users become profiles keyed by the platform username;
+    the local password column and the launch-nonce and support-request tables go."""
+    await conn.execute(sa.text("DROP TABLE IF EXISTS sso_launch_nonce"))
+    await conn.execute(sa.text("DROP TABLE IF EXISTS auth_support_requests"))
+    if not await _table_exists(conn, "users"):
+        return  # fresh database: models.User is created later without password_hash and with platform_username
+    if conn.dialect.name == "sqlite":
+        if "password_hash" in await _column_names(conn, "users"):
+            await conn.execute(sa.text("ALTER TABLE users DROP COLUMN password_hash"))
+    else:
+        await conn.execute(sa.text("ALTER TABLE users DROP COLUMN IF EXISTS password_hash"))
+    await _add_column_if_missing(conn, "users", "platform_username", "platform_username VARCHAR")
+    # Existing officers sign in to the platform with their employee id (scripts/import-iqw-users.mjs maps
+    # employee_id -> username), so the existing row stays their profile.
+    await conn.execute(
+        sa.text("UPDATE users SET platform_username = employee_id WHERE platform_username IS NULL AND employee_id IS NOT NULL")
+    )
+    await conn.execute(
+        sa.text("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_platform_username ON users (platform_username)")
+    )
+
 MIGRATIONS: list[tuple[str, Migration]] = [
     ("20260504_001_parse_record_object_storage", _migration_parse_record_object_storage),
     ("20260504_002_case_document_object_storage", _migration_case_document_object_storage),
@@ -596,6 +619,7 @@ MIGRATIONS: list[tuple[str, Migration]] = [
     ("20260506_005_petition_checklist_intelligence", _migration_petition_checklist_intelligence),
     ("20260506_006_case_petition_analysis", _migration_case_petition_analysis),
     ("20260507_001_section_recommendation_enhanced_fields", _migration_section_recommendation_enhanced_fields),
+    ("20261213_001_platform_profiles", _migration_platform_profiles),
 ]
 
 

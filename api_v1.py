@@ -25,7 +25,6 @@ from external_interfaces import (
     is_document_ai_supported_mime,
     run_configured_ocr,
 )
-from hrms import HRMSProfile, authenticate_hrms
 from governance import validate_kb_entry, validate_kb_promotion
 from ai_workflows import (
     analyze_judgment_document,
@@ -72,21 +71,12 @@ from cases import (
     search_offence_types_data,
 )
 from auth import (
-    blacklist_token,
-    check_lockout,
-    clear_failed_attempts,
-    create_access_token,
-    create_refresh_token,
-    decode_token,
-    hash_password,
-    is_blacklisted,
-    record_failed_attempt,
     require_auth,
     require_permission,
     require_role,
-    verify_password,
 )
 from database import get_db, get_engine, parse_records
+from platform_token import platform_principal
 from models import User
 
 
@@ -168,42 +158,6 @@ def check_rate_limit(request: Request, rpm: int = 100) -> None:
     log["ts"] = timestamps
 
 
-# --- Auth / User Pydantic Schemas ---
-
-class LoginRequest(BaseModel):
-    employee_id: str
-    password: str
-
-class LoginResponse(BaseModel):
-    access_token: str
-    refresh_token: str
-    user: dict
-
-class RefreshRequest(BaseModel):
-    refresh_token: str
-
-class TokenResponse(BaseModel):
-    access_token: str
-
-_VALID_ROLES = {"Senior_Command", "Zone_Officer", "SHO", "IO", "Clerk", "AI_Admin", "System_Admin", "Analyst", "Investigator", "Supervisor"}
-
-class UserCreateRequest(BaseModel):
-    employee_id: str
-    full_name: str
-    role: str
-    password: str
-
-    @classmethod
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-
-    def validate_role(self) -> None:
-        if self.role not in _VALID_ROLES:
-            raise ValueError(f"role must be one of {_VALID_ROLES}")
-        if len(self.password) < 8:
-            raise ValueError("password must be at least 8 characters")
-
-
 # --- Case Workbench Pydantic Schemas ---
 
 class CaseCreateRequest(BaseModel):
@@ -280,95 +234,6 @@ class KbEntryRequest(BaseModel):
 
 # --- DB-backed user helpers ---
 
-async def _get_user_by_employee_id(employee_id: str, db: AsyncSession) -> Optional[dict]:
-    """Look up a user by employee_id. Returns dict or None."""
-    result = await db.execute(
-        select(User).where(User.employee_id == employee_id, User.is_active == True)
-    )
-    user = result.scalars().first()
-    if user is None:
-        return None
-    return {
-        "id": user.id,
-        "employee_id": user.employee_id,
-        "full_name": user.full_name,
-        "rank": user.rank,
-        "designation": user.designation,
-        "police_station_id": user.police_station_id,
-        "role": user.role.value if hasattr(user.role, "value") else user.role,
-        "password_hash": user.password_hash,
-    }
-
-
-async def _create_user(
-    employee_id: str,
-    full_name: str,
-    role: str,
-    password_hash: Optional[str],
-    db: AsyncSession,
-    rank: Optional[str] = None,
-    designation: Optional[str] = None,
-    police_station_id: Optional[str] = None,
-) -> dict:
-    """Create a new user in the DB."""
-    user = User(
-        employee_id=employee_id,
-        full_name=full_name,
-        rank=rank,
-        designation=designation,
-        police_station_id=police_station_id,
-        role=role,
-        password_hash=password_hash,
-        is_active=True,
-    )
-    db.add(user)
-    await db.flush()
-    return {
-        "id": user.id,
-        "employee_id": user.employee_id,
-        "full_name": user.full_name,
-        "rank": user.rank,
-        "designation": user.designation,
-        "police_station_id": user.police_station_id,
-        "role": user.role.value if hasattr(user.role, "value") else user.role,
-    }
-
-
-async def _sync_hrms_user(profile: HRMSProfile, db: AsyncSession) -> dict:
-    """Create or update the local user row from an authenticated HRMS profile."""
-    result = await db.execute(
-        select(User).where(User.employee_id == profile.employee_id, User.is_active == True)
-    )
-    user = result.scalars().first()
-    if user is None:
-        return await _create_user(
-            employee_id=profile.employee_id,
-            full_name=profile.full_name,
-            role=profile.role,
-            password_hash=None,
-            db=db,
-            rank=profile.rank,
-            designation=profile.designation,
-            police_station_id=profile.police_station_id,
-        )
-    user.full_name = profile.full_name
-    user.rank = profile.rank
-    user.designation = profile.designation
-    user.police_station_id = profile.police_station_id
-    user.role = profile.role
-    await db.flush()
-    return {
-        "id": user.id,
-        "employee_id": user.employee_id,
-        "full_name": user.full_name,
-        "rank": user.rank,
-        "designation": user.designation,
-        "police_station_id": user.police_station_id,
-        "role": user.role.value if hasattr(user.role, "value") else user.role,
-        "password_hash": user.password_hash,
-    }
-
-
 async def _list_users(db: AsyncSession) -> list[dict]:
     """Return all active users."""
     result = await db.execute(select(User).where(User.is_active == True))
@@ -386,7 +251,8 @@ async def _list_users(db: AsyncSession) -> list[dict]:
 
 # --- V1 Router ---
 
-v1_router = APIRouter(prefix="/api/v1", tags=["v1"])
+# Every /api/v1 route requires the verified platform access token (ADR-006 D-P6-3, CF-TOKEN).
+v1_router = APIRouter(prefix="/api/v1", tags=["v1"], dependencies=[Depends(platform_principal)])
 
 # Sub-routers (will be populated by later phases)
 auth_router = APIRouter(prefix="/auth", tags=["auth"])
@@ -403,95 +269,38 @@ offence_types_router = APIRouter(prefix="/offence-types", tags=["offence-types"]
 
 
 # --- Auth Endpoints ---
-
-@auth_router.post("/login", response_model=LoginResponse)
-async def login(body: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)) -> LoginResponse:
-    """Authenticate with employee_id + password, return token pair."""
-    check_rate_limit(request, rpm=10)
-
-    # Lockout check (raises if locked)
-    check_lockout(body.employee_id)
-
-    hrms_profile = await authenticate_hrms(body.employee_id, body.password)
-    user = await _sync_hrms_user(hrms_profile, db) if hrms_profile else await _get_user_by_employee_id(body.employee_id, db)
-    local_password_ok = bool(user and user.get("password_hash") and verify_password(body.password, user["password_hash"]))
-    if user is None or (hrms_profile is None and not local_password_ok):
-        record_failed_attempt(body.employee_id)
-        raise_api_error(
-            ErrorCode.AUTHENTICATION_ERROR,
-            "Invalid Employee ID or password. Please try again.",
-        )
-
-    clear_failed_attempts(body.employee_id)
-
-    access_token = create_access_token(user["id"], user["role"])
-    refresh_token = create_refresh_token(user["id"], role=user["role"])
-
-    return LoginResponse(
-        access_token=access_token,
-        refresh_token=refresh_token,
-        user={
-            "id": user["id"],
-            "name": user["full_name"],
-            "role": user["role"],
-            "employee_id": user["employee_id"],
-            "rank": user.get("rank"),
-            "designation": user.get("designation"),
-            "police_station_id": user.get("police_station_id"),
-        },
-    )
-
-
-@auth_router.post("/refresh", response_model=TokenResponse)
-async def refresh(body: RefreshRequest, request: Request) -> TokenResponse:
-    """Exchange a valid refresh token for a new access token."""
-    check_rate_limit(request, rpm=10)
-
-    if is_blacklisted(body.refresh_token):
-        raise_api_error(ErrorCode.AUTHENTICATION_ERROR, "Token has been revoked.")
-
-    payload = decode_token(body.refresh_token)
-
-    if payload.get("type") != "refresh":
-        raise_api_error(ErrorCode.AUTHENTICATION_ERROR, "Token is not a refresh token.")
-
-    new_access = create_access_token(payload["sub"], payload.get("role", ""))
-    return TokenResponse(access_token=new_access)
-
-
-@auth_router.post("/logout")
-async def logout(request: Request, current_user: dict = Depends(require_auth)) -> dict:
-    """Blacklist the caller's current access token."""
-    auth_header = request.headers.get("Authorization", "")
-    token = auth_header.replace("Bearer ", "") if auth_header.startswith("Bearer ") else ""
-    if token:
-        blacklist_token(token)
-    return {"message": "Logged out successfully."}
-
+# Sign-in, refresh and sign-out belong to the platform (ADR-006 OD-1); IQW only reports the verified caller.
 
 @auth_router.get("/me")
 async def me(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_auth),
 ) -> dict:
-    """Return the authenticated user's current synced profile."""
+    """Return the verified caller: the local profile plus the roles and scope of the platform token."""
     user_row = await db.get(User, current_user.get("sub"))
-    if user_row is not None:
-        return {
-            "id": user_row.id,
-            "name": user_row.full_name,
-            "role": user_row.role.value if hasattr(user_row.role, "value") else user_row.role,
-            "employee_id": user_row.employee_id,
-            "rank": user_row.rank,
-            "designation": user_row.designation,
-            "police_station_id": user_row.police_station_id,
-        }
-    return {
+    profile = {
         "id": current_user.get("sub"),
         "name": current_user.get("name"),
-        "role": current_user.get("role"),
-        "employee_id": current_user.get("employee_id"),
+        "employee_id": None,
+        "rank": None,
+        "designation": None,
+        "police_station_id": None,
     }
+    if user_row is not None:
+        profile.update(
+            name=user_row.full_name,
+            employee_id=user_row.employee_id,
+            rank=user_row.rank,
+            designation=user_row.designation,
+            police_station_id=user_row.police_station_id,
+        )
+    profile.update(
+        role=current_user.get("role"),
+        roles=current_user.get("roles") or [],
+        username=current_user.get("preferred_username"),
+        scope=current_user.get("scope") or {},
+    )
+    return profile
 
 
 # --- Admin / User-Management Endpoints ---
@@ -535,30 +344,6 @@ async def list_users_endpoint(
     return await _list_users(db)
 
 
-@admin_router.post("/users")
-async def create_user_endpoint(
-    body: UserCreateRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_role("System_Admin")),
-) -> dict:
-    """Create a new user (System_Admin only)."""
-    if body.role not in _VALID_ROLES:
-        raise_api_error(ErrorCode.VALIDATION_ERROR, f"role must be one of {sorted(_VALID_ROLES)}", field="role")
-    if len(body.password) < 8:
-        raise_api_error(ErrorCode.VALIDATION_ERROR, "password must be at least 8 characters", field="password")
-    existing = await _get_user_by_employee_id(body.employee_id, db)
-    if existing is not None:
-        raise_api_error(
-            ErrorCode.CONFLICT,
-            f"User with employee_id '{body.employee_id}' already exists.",
-            field="employee_id",
-        )
-
-    password_hash = hash_password(body.password)
-    user = await _create_user(body.employee_id, body.full_name, body.role, password_hash, db)
-    return user
-
-
 @admin_router.get("/external-interfaces")
 async def external_interfaces_endpoint(
     current_user: dict = Depends(require_role("System_Admin")),
@@ -571,7 +356,6 @@ async def external_interfaces_endpoint(
     return {
         "interfaces": external_interface_registry(),
         "configured": {
-            "hrms": configured("HRMS_AUTH_URL"),
             "cctns": configured("CCTNS_SYNC_URL"),
             "dsc": (os.getenv("DSC_TOKEN_PRESENT", "").lower() in {"1", "true", "yes"}),
             "google_document_ai": configured("DOC_AI_PROJECT_ID", "DOC_AI_LOCATION", "DOC_AI_PROCESSOR_ID"),

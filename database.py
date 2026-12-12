@@ -63,21 +63,6 @@ parse_records = sa.Table(
     ),
 )
 
-auth_support_requests = sa.Table(
-    "auth_support_requests",
-    metadata,
-    sa.Column("id", sa.Text, primary_key=True),
-    sa.Column("request_type", sa.Text, nullable=False),
-    sa.Column("user_identifier", sa.Text, nullable=False),
-    sa.Column("message", sa.Text, nullable=True),
-    sa.Column("status", sa.Text, nullable=False, server_default=sa.text("'open'")),
-    sa.Column("client_fingerprint", sa.Text, nullable=True),
-    sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=True),
-    sa.Column("resolved_at", sa.DateTime(timezone=True), nullable=True),
-    sa.Column("resolved_by", sa.Text, nullable=True),
-)
-
 petition_rewrite_requests = sa.Table(
     "petition_rewrite_requests",
     metadata,
@@ -306,8 +291,6 @@ rewrite_audit_events = sa.Table(
 _idx_created = sa.Index("ix_parse_records_created_at", parse_records.c.created_at.desc())
 _idx_kis_status = sa.Index("ix_parse_records_kis_index_status", parse_records.c.kis_index_status)
 _idx_kis_queue = sa.Index("ix_parse_records_kis_queue", parse_records.c.kis_index_status, parse_records.c.kis_next_attempt_at, parse_records.c.created_at)
-_idx_support_status = sa.Index("ix_auth_support_requests_status_created", auth_support_requests.c.status, auth_support_requests.c.created_at.desc())
-_idx_support_type = sa.Index("ix_auth_support_requests_type_created", auth_support_requests.c.request_type, auth_support_requests.c.created_at.desc())
 _idx_rewrite_parse_status = sa.Index("ix_petition_rewrite_parse_status", petition_rewrite_requests.c.parse_record_id, petition_rewrite_requests.c.generation_status)
 _idx_rewrite_created = sa.Index("ix_petition_rewrite_created_at", petition_rewrite_requests.c.created_at.desc())
 _idx_placeholder_request_order = sa.Index("ix_petition_placeholders_request_order", petition_placeholders.c.rewrite_request_id, petition_placeholders.c.display_order)

@@ -341,6 +341,10 @@ class User(AuditMixin, Base):
     employee_id: Mapped[str] = mapped_column(
         sa.String, unique=True, nullable=False,
     )
+    # Profile key (ADR-006 OD-1, D-P1-8): the platform username; IQW keeps no credentials.
+    platform_username: Mapped[Optional[str]] = mapped_column(
+        sa.String, unique=True, nullable=True,
+    )
     full_name: Mapped[str] = mapped_column(sa.String, nullable=False)
     rank: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
     designation: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
@@ -355,7 +359,6 @@ class User(AuditMixin, Base):
     )
     email: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
     phone: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
-    password_hash: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
     is_active: Mapped[bool] = mapped_column(
         sa.Boolean, default=True, nullable=False,
     )
