@@ -163,16 +163,18 @@ class TestCaseCRUD(AsyncTestCase):
         self.assertIsNone(await get_case("nonexistent", self.db))
 
     async def test_list_cases_io_own(self):
-        await create_case({"case_type": "FIR", "crime_no": "0003/2026"}, "u1", self.db)
-        await create_case({"case_type": "FIR", "crime_no": "0004/2026"}, "u2", self.db)
-        result = await list_cases("u1", "IO", db=self.db)
+        async with _SqliteCases() as db:
+            await db.case("c-0003", None, "u1")
+            await db.case("c-0004", None, "u2")
+            result = await db.list({"sub": "u1", "role": "IO", "scope": {"nodes": ["ap"]}})
         self.assertEqual(len(result["items"]), 1)
         self.assertEqual(result["total"], 1)
 
     async def test_list_cases_admin_all(self):
-        await create_case({"case_type": "FIR", "crime_no": "0005/2026"}, "u1", self.db)
-        await create_case({"case_type": "FIR", "crime_no": "0006/2026"}, "u2", self.db)
-        result = await list_cases("u1", "System_Admin", db=self.db)
+        async with _SqliteCases() as db:
+            await db.case("c-0005", None, "u1")
+            await db.case("c-0006", None, "u2")
+            result = await db.list({"sub": "u1", "role": "System_Admin", "scope": {"nodes": ["ap"]}})
         self.assertEqual(len(result["items"]), 2)
         self.assertEqual(result["total"], 2)
 
@@ -255,8 +257,9 @@ class TestCaseCRUD(AsyncTestCase):
         case = await create_case(
             {"case_type": "FIR", "crime_no": "0008/2026"}, "u1", self.db
         )
-        owner = await ensure_case_access(case["id"], {"sub": "u1", "role": "IO"}, self.db)
-        admin = await ensure_case_access(case["id"], {"sub": "admin", "role": "System_Admin"}, self.db)
+        state = {"tenant": "ap", "nodes": ["ap"]}  # ADR-006 D-P6-4: access also needs the case within the token scope
+        owner = await ensure_case_access(case["id"], {"sub": "u1", "role": "IO", "scope": state}, self.db)
+        admin = await ensure_case_access(case["id"], {"sub": "admin", "role": "System_Admin", "scope": state}, self.db)
         self.assertEqual(owner.id, case["id"])
         self.assertEqual(admin.id, case["id"])
 
@@ -267,7 +270,7 @@ class TestCaseCRUD(AsyncTestCase):
             {"case_type": "FIR", "crime_no": "0009/2026"}, "u1", self.db
         )
         with self.assertRaises(HTTPException) as ctx:
-            await ensure_case_access(case["id"], {"sub": "u2", "role": "IO"}, self.db)
+            await ensure_case_access(case["id"], {"sub": "u2", "role": "IO", "scope": {"tenant": "ap", "nodes": ["ap"]}}, self.db)
         self.assertEqual(ctx.exception.status_code, 403)
 
 
@@ -575,56 +578,65 @@ class TestRBACPermissions(AsyncTestCase):
 
 
 class TestClerkPoliceStationFilter(AsyncTestCase):
-    """Clerk and SHO should see cases from their police station, not just own."""
-
-    async def asyncSetUp(self):
-        await super().asyncSetUp()
-        self.db.clear()
-        # Create a user with police_station_id
-        from models import User, UserRole
-        self.clerk_user = User(
-            employee_id="CLERK01",
-            full_name="Test Clerk",
-            role=UserRole.Clerk,
-            police_station_id="PS_001",
-        )
-        self.db.add(self.clerk_user)
+    """Clerk and SHO see every case at the stations within their token scope, not just their own (ADR-006 D-P6-4:
+    the station comes from the token's scope.nodes, never from the local users.police_station_id column)."""
 
     async def test_clerk_sees_station_cases(self):
-        # Create cases at the clerk's station by different IOs
-        c1 = await create_case(
-            {"case_type": "FIR", "crime_no": "0070/2026", "police_station_id": "PS_001"},
-            "io_user_1", self.db,
-        )
-        c2 = await create_case(
-            {"case_type": "FIR", "crime_no": "0071/2026", "police_station_id": "PS_001"},
-            "io_user_2", self.db,
-        )
-        # Case at a different station
-        await create_case(
-            {"case_type": "FIR", "crime_no": "0072/2026", "police_station_id": "PS_002"},
-            "io_user_3", self.db,
-        )
-        result = await list_cases(self.clerk_user.id, "Clerk", db=self.db)
+        async with _SqliteCases() as db:
+            await db.station("PS_001", "ap.d01.s001")
+            await db.station("PS_002", "ap.d01.s002")
+            await db.case("c-0070", "PS_001", "io_user_1")
+            await db.case("c-0071", "PS_001", "io_user_2")
+            await db.case("c-0072", "PS_002", "io_user_3")  # a different station
+            result = await db.list({"sub": "clerk-1", "role": "Clerk", "scope": {"nodes": ["ap.d01.s001"]}})
         # Clerk should see both cases at PS_001, not the one at PS_002
         self.assertEqual(result["total"], 2)
         ids = {item["id"] for item in result["items"]}
-        self.assertIn(c1["id"], ids)
-        self.assertIn(c2["id"], ids)
+        self.assertEqual(ids, {"c-0070", "c-0071"})
 
     async def test_clerk_no_station_sees_own_only(self):
-        from models import User, UserRole
-        clerk_no_ps = User(
-            employee_id="CLERK02",
-            full_name="Clerk No Station",
-            role=UserRole.Clerk,
-        )
-        self.db.add(clerk_no_ps)
-        await create_case(
-            {"case_type": "FIR", "crime_no": "0073/2026"}, "other_io", self.db,
-        )
-        result = await list_cases(clerk_no_ps.id, "Clerk", db=self.db)
+        """A clerk whose token carries no scope node sees nothing, not even cases at the tenant root."""
+        async with _SqliteCases() as db:
+            await db.case("c-0073", None, "other_io")
+            result = await db.list({"sub": "clerk-2", "role": "Clerk", "scope": {"nodes": []}})
         self.assertEqual(result["total"], 0)
+
+
+class _SqliteCases:
+    """A real SQLite database with the case tables (scope_clause runs as SQL, which the in-memory mock cannot)."""
+
+    async def __aenter__(self):
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from models import Base, Case, CaseDocument, OffenceType, PoliceStation, User
+
+        self.engine = create_async_engine("sqlite+aiosqlite://")
+        tables = [User.__table__, PoliceStation.__table__, OffenceType.__table__, Case.__table__, CaseDocument.__table__]
+        async with self.engine.begin() as conn:
+            await conn.run_sync(lambda c: Base.metadata.create_all(c, tables=tables))
+        self.session = async_sessionmaker(self.engine, expire_on_commit=False)()
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.session.close()
+        await self.engine.dispose()
+
+    async def station(self, sid, node_path):
+        from models import PoliceStation
+
+        self.session.add(PoliceStation(id=sid, station_code=sid, name=sid, node_path=node_path))
+        await self.session.commit()
+
+    async def case(self, cid, station_id, io_id):
+        from models import Case, CaseStatus, CaseType
+
+        self.session.add(
+            Case(id=cid, case_type=CaseType.FIR, crime_no=cid, police_station_id=station_id, io_id=io_id,
+                 created_by=io_id, status=CaseStatus.Complaint_Received)
+        )
+        await self.session.commit()
+
+    async def list(self, user):
+        return await list_cases(user, db=self.session)
 
 
 class TestStatutoryDeadlines(AsyncTestCase):

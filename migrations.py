@@ -599,6 +599,40 @@ async def _migration_platform_profiles(conn: AsyncConnection) -> None:
         sa.text("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_platform_username ON users (platform_username)")
     )
 
+
+async def _migration_station_node_path(conn: AsyncConnection) -> None:
+    """ADR-006 P6-04 (D-P6-4): every police station carries its platform hierarchy node, filled from the committed
+    mapping data/iqw-station-nodes.json; an unmapped station gets the tenant root 'ap' (state-level tokens only).
+    Parse records get a node too: their case's station node, else the tenant root."""
+    from scope import TENANT_ROOT, station_node_mapping
+
+    if await _table_exists(conn, "police_stations"):
+        await _add_column_if_missing(conn, "police_stations", "node_path", "node_path VARCHAR NOT NULL DEFAULT 'ap'")
+        await conn.execute(
+            sa.text("UPDATE police_stations SET node_path = :root WHERE node_path IS NULL OR node_path = ''"),
+            {"root": TENANT_ROOT},
+        )
+        for station_id, node_path in sorted(station_node_mapping().items()):
+            await conn.execute(
+                sa.text("UPDATE police_stations SET node_path = :node WHERE id = :id"),
+                {"node": node_path, "id": station_id},
+            )
+        await conn.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_police_stations_node_path ON police_stations(node_path)"))
+    if await _table_exists(conn, "parse_records"):
+        await _add_column_if_missing(conn, "parse_records", "node_path", "node_path TEXT NOT NULL DEFAULT 'ap'")
+        if await _table_exists(conn, "cases") and await _table_exists(conn, "police_stations"):
+            await conn.execute(
+                sa.text(
+                    "UPDATE parse_records SET node_path = ("
+                    "SELECT ps.node_path FROM cases c JOIN police_stations ps ON ps.id = c.police_station_id "
+                    "WHERE c.id = parse_records.case_id) "
+                    "WHERE case_id IS NOT NULL AND EXISTS ("
+                    "SELECT 1 FROM cases c JOIN police_stations ps ON ps.id = c.police_station_id "
+                    "WHERE c.id = parse_records.case_id)"
+                )
+            )
+        await conn.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_parse_records_node_path ON parse_records(node_path)"))
+
 MIGRATIONS: list[tuple[str, Migration]] = [
     ("20260504_001_parse_record_object_storage", _migration_parse_record_object_storage),
     ("20260504_002_case_document_object_storage", _migration_case_document_object_storage),
@@ -620,6 +654,7 @@ MIGRATIONS: list[tuple[str, Migration]] = [
     ("20260506_006_case_petition_analysis", _migration_case_petition_analysis),
     ("20260507_001_section_recommendation_enhanced_fields", _migration_section_recommendation_enhanced_fields),
     ("20261213_001_platform_profiles", _migration_platform_profiles),
+    ("20261213_002_station_node_path", _migration_station_node_path),
 ]
 
 

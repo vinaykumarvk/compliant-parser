@@ -36,6 +36,15 @@ from external_interfaces import (
 )
 from ocr_enhancements import classify_confidence, detect_language_enhanced
 from database import parse_records
+from scope import (
+    TENANT_ROOT,
+    case_node_expr,
+    case_node_path,
+    is_within_scope,
+    node_or_root,
+    scope_clause,
+    station_node_path,
+)
 from models import (
     Case, CaseDocument, CaseActivity, ActionTrackerTask,
     Notification, PoliceStation, OffenceType, DocumentType, User,
@@ -379,25 +388,51 @@ def _normalise_priority(value: str) -> str:
 
 
 GLOBAL_CASE_ACCESS_ROLES = {"System_Admin", "AI_Admin", "Admin", "Supervisor"}
+# Within the token's scope these roles see every case; any other role (IO, ...) sees only cases it owns.
+SCOPE_WIDE_CASE_ROLES = GLOBAL_CASE_ACCESS_ROLES | {"Senior_Command", "Zone_Officer", "SHO", "Clerk"}
 
 
-def can_access_case(case: Case, user: dict) -> bool:
-    """Return True when the authenticated user may access the case."""
-    role = user.get("role")
+def _caller_roles(user: dict) -> set[str]:
+    roles = user.get("roles")
+    out = {r for r in roles if isinstance(r, str)} if isinstance(roles, (list, tuple, set)) else set()
+    if isinstance(user.get("role"), str):
+        out.add(user["role"])
+    return out
+
+
+def _owns_case(case: Case, user: dict) -> bool:
     user_id = user.get("sub")
-    if role in GLOBAL_CASE_ACCESS_ROLES:
-        return True
     return bool(user_id and user_id in {case.io_id, case.created_by})
 
 
+def can_access_case(case: Case, user: dict, node_path: Optional[str] = None) -> bool:
+    """True when the case's node is within the token's scope.nodes (ADR-006 D-P6-4) and the caller's roles allow it:
+    scope-wide roles see every case in scope, other roles only the cases they own. No scope nodes: never."""
+    if not is_within_scope(node_or_root(node_path), user):
+        return False
+    if _caller_roles(user) & SCOPE_WIDE_CASE_ROLES:
+        return True
+    return _owns_case(case, user)
+
+
 async def ensure_case_access(case_id: str, user: dict, db: AsyncSession) -> Case:
-    """Load a case and enforce case-level authorization for direct-ID routes."""
+    """Load a case and enforce scope and case-level authorization for direct-ID routes."""
     case = await db.get(Case, case_id)
     if case is None:
         _api_error("NOT_FOUND", f"Case '{case_id}' not found.")
-    if not can_access_case(case, user):
+    if not can_access_case(case, user, await case_node_path(case, db)):
         _api_error("AUTHORIZATION_ERROR", f"User is not authorized to access case '{case_id}'.")
     return case
+
+
+async def ensure_station_in_scope(police_station_id: Optional[str], user: dict, db: AsyncSession) -> None:
+    """A case may only be placed at a station whose node is within the caller's scope."""
+    if not police_station_id:
+        return
+    station = await db.get(PoliceStation, police_station_id)
+    node = node_or_root(getattr(station, "node_path", None)) if station is not None else station_node_path(police_station_id)
+    if not is_within_scope(node, user):
+        _api_error("AUTHORIZATION_ERROR", f"Police station '{police_station_id}' is outside your scope.", "police_station_id")
 
 
 # ---------------------------------------------------------------------------
@@ -430,8 +465,10 @@ def _case_to_dict(case: Case, sync_result: Optional[CCTNSSyncResult] = None) -> 
     try:
         ps = case.police_station
         data["police_station_name"] = ps.name if ps else None
+        data["node_path"] = node_or_root(ps.node_path) if ps else TENANT_ROOT
     except Exception:
         data["police_station_name"] = None
+        data.setdefault("node_path", None)
     try:
         ot = case.primary_offence_type
         data["primary_offence_type_name"] = ot.name if ot else None
@@ -916,10 +953,11 @@ async def get_case(case_id: str, db: AsyncSession) -> Optional[dict]:
     return _case_to_dict(case) if case else None
 
 
-async def list_cases(user_id: str, role: str, filters: Optional[dict] = None, *, db: AsyncSession) -> dict:
+async def list_cases(user: dict, filters: Optional[dict] = None, *, db: AsyncSession) -> dict:
     """List cases visible to the caller with pagination.
 
-    IO sees only own cases; System_Admin / Admin sees all.
+    Only cases whose node is within the token's scope.nodes (ADR-006 D-P6-4); within that, scope-wide roles see
+    every case and other roles (IO) only their own. Each item carries its ``node_path``.
     Filters: status, police_station_id, date_from, date_to, page, page_size.
     Returns: {"items": [...], "total": N, "page": P, "page_size": S}
     """
@@ -932,19 +970,10 @@ async def list_cases(user_id: str, role: str, filters: Optional[dict] = None, *,
         )
     )
 
-    if role in ("System_Admin", "Admin", "AI_Admin"):
-        pass  # full visibility
-    elif role in ("Clerk", "SHO"):
-        # Clerk / SHO see all cases at their police station
-        user_obj = await db.get(User, user_id)
-        if user_obj and user_obj.police_station_id:
-            stmt = stmt.where(Case.police_station_id == user_obj.police_station_id)
-        else:
-            # No station assigned — fall back to own cases only
-            stmt = stmt.where(Case.io_id == user_id)
-    else:
-        # IO and others see only their own cases
-        stmt = stmt.where(Case.io_id == user_id)
+    stmt = stmt.where(scope_clause(case_node_expr(), user))
+    if not (_caller_roles(user) & SCOPE_WIDE_CASE_ROLES):
+        user_id = user.get("sub")
+        stmt = stmt.where(sa.or_(Case.io_id == user_id, Case.created_by == user_id))
 
     if filters:
         if filters.get("status"):

@@ -29,6 +29,7 @@ def _make_fake_row(
     completeness_score: float = 0.75,
     created_at: datetime | None = None,
     gaps: dict | None = None,
+    node_path: str = "ap.d01.s011",
 ) -> MagicMock:
     """Build a mock row that behaves like a SQLAlchemy Row."""
     if record_id is None:
@@ -50,6 +51,7 @@ def _make_fake_row(
     row.created_at = created_at
     row.gaps = gaps
     row.police_station = None
+    row.node_path = node_path
     row.nature_of_offence = None
     row.language = None
     row.bns_sections = None
@@ -204,14 +206,17 @@ class AppEndpointTests(_BaseAppTestCase):
         self.assertIn("Checklist Analysis", response.text)
 
     def test_health_returns_ok(self) -> None:
+        """ADR-006 D-P6-4 (CF-HEALTH): /health is liveness only, with no configuration flags or dependency state."""
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertEqual(data["status"], "ok")
-        self.assertEqual(data["parser_mode"], "police_complaint")
-        self.assertTrue(data["auth_required"])
-        self.assertEqual(data["database_status"], "ok")
-        self.assertTrue(data["database_table_ready"])
+        self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_health_is_liveness_even_when_the_database_is_down(self) -> None:
+        with patch("app.get_database_health", new=AsyncMock(return_value={"status": "error", "table_ready": False, "detail": "unreachable"})):
+            self.assertEqual(self.client.get("/health").status_code, 200)
+            ready = self.client.get("/ready")
+        self.assertEqual(ready.status_code, 503)
+        self.assertEqual(ready.json(), {"status": "not_ready"})
 
     def test_api_health_returns_ok(self) -> None:
         self._login()
@@ -494,12 +499,22 @@ class HistoryEndpointTests(_BaseAppTestCase):
         self._init_db_patch.start()
         self._db_health_patch.start()
         self._engine_patch.start()
+        # ADR-006 D-P6-4: the record addressed by id sits at the test token's node unless a test says otherwise.
+        self.record_node = "ap.d01.s011"
+        self._node_patches = [
+            patch("app._parse_record_node", new=AsyncMock(side_effect=lambda _conn, _id: self.record_node)),
+            patch("app._rewrite_request_node", new=AsyncMock(side_effect=lambda _conn, _id: self.record_node)),
+        ]
+        for node_patch in self._node_patches:
+            node_patch.start()
 
         _rate_limit_log.clear()
         self.client = TestClient(app, raise_server_exceptions=False)
         self._login()
 
     def tearDown(self) -> None:
+        for node_patch in self._node_patches:
+            node_patch.stop()
         self._engine_patch.stop()
         self._db_health_patch.stop()
         self._init_db_patch.stop()
@@ -554,6 +569,26 @@ class HistoryEndpointTests(_BaseAppTestCase):
 
         response = self.client.get(f"/api/history/{uuid.uuid4()}")
         self.assertEqual(response.status_code, 404)
+
+    def test_history_record_outside_token_scope_is_not_found(self) -> None:
+        """ADR-006 D-P6-4: a parse record at another district is invisible (404) to a station token."""
+        row = _make_fake_row()
+        result_mock = MagicMock()
+        result_mock.first.return_value = row
+        self.conn.execute = AsyncMock(return_value=result_mock)
+        self.record_node = "ap.d02.s021"
+        for path in (f"/api/history/{row.id}", f"/api/history/{row.id}/file"):
+            self.assertEqual(self.client.get(path).status_code, 404, path)
+        self.assertEqual(self.client.delete(f"/api/history/{row.id}").status_code, 404)
+
+    def test_list_history_is_filtered_by_token_scope(self) -> None:
+        result_mock = MagicMock()
+        result_mock.__iter__ = MagicMock(return_value=iter([]))
+        self.conn.execute = AsyncMock(return_value=result_mock)
+        self.client.get("/api/history")
+        sql = str(self.conn.execute.await_args.args[0].compile(compile_kwargs={"literal_binds": True}))
+        self.assertIn("parse_records.node_path = 'ap.d01.s011'", sql)
+        self.assertIn("parse_records.node_path LIKE 'ap.d01.s011.%'", sql)
 
     def test_get_history_pdf(self) -> None:
         pdf_bytes = _minimal_pdf_bytes()
@@ -795,11 +830,21 @@ class RewriteRequestEndpointTests(_BaseAppTestCase):
         self._init_db_patch.start()
         self._db_health_patch.start()
         self._engine_patch.start()
+        # ADR-006 D-P6-4: the record addressed by id sits at the test token's node unless a test says otherwise.
+        self.record_node = "ap.d01.s011"
+        self._node_patches = [
+            patch("app._parse_record_node", new=AsyncMock(side_effect=lambda _conn, _id: self.record_node)),
+            patch("app._rewrite_request_node", new=AsyncMock(side_effect=lambda _conn, _id: self.record_node)),
+        ]
+        for node_patch in self._node_patches:
+            node_patch.start()
         _rate_limit_log.clear()
         self.client = TestClient(app, raise_server_exceptions=False)
         self._login()
 
     def tearDown(self) -> None:
+        for node_patch in self._node_patches:
+            node_patch.stop()
         self._engine_patch.stop()
         self._db_health_patch.stop()
         self._init_db_patch.stop()
@@ -828,6 +873,16 @@ class RewriteRequestEndpointTests(_BaseAppTestCase):
         fetched = response.json()
         self.assertEqual(fetched["request"]["id"], created["request"]["id"])
         self.assertGreaterEqual(len(fetched["audit_events"]), 2)
+
+    def test_rewrite_request_outside_token_scope_is_not_found(self) -> None:
+        """ADR-006 D-P6-4: a petition-assistance packet over a record at another district is invisible (404)."""
+        created = self._create_packet()
+        self.record_node = "ap.d02.s021"
+        response = self.client.get(f"/api/rewrite-requests/{created['request']['id']}")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["detail"]["error"]["code"], "REWRITE_REQUEST_NOT_FOUND")
+        again = self.client.post("/api/rewrite-requests", json={"parse_record_id": self.parse_record_id})
+        self.assertEqual(again.status_code, 404)
 
     def test_admin_can_create_and_update_checklist_question(self) -> None:
         response = self.client.post(

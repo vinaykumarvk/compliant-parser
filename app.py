@@ -27,7 +27,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from platform_token import api_token_guard, platform_principal
+from scope import TENANT_ROOT, home_node, is_within_scope, node_or_root, scope_clause
 from platform_token import install as install_platform_token
+from telemetry import setup_telemetry, shutdown_telemetry
 
 from complaint_parsing import (
     _build_openai_ssl_context,
@@ -465,11 +467,87 @@ async def _require_platform_user(principal: dict = Depends(platform_principal)) 
     return str(principal["preferred_username"])
 
 
+def _request_principal(request: Request) -> dict:
+    """The verified platform caller of this /api request (set by platform_token.api_token_guard)."""
+    principal = getattr(request.state, "platform_principal", None)
+    return principal if isinstance(principal, dict) else {}
+
+
+async def _case_node_path(conn: Any, case_id: Optional[str]) -> Optional[str]:
+    """Node of a case (its station's node, else the tenant root); None when the case does not exist."""
+    if not case_id:
+        return None
+    row = (
+        await conn.execute(
+            sa.text(
+                "SELECT ps.node_path AS node_path, c.id AS id FROM cases c "
+                "LEFT JOIN police_stations ps ON ps.id = c.police_station_id WHERE c.id = :id"
+            ),
+            {"id": str(case_id)},
+        )
+    ).first()
+    if row is None:
+        return None
+    return node_or_root(row.node_path)
+
+
+async def _parse_record_node(conn: Any, record_id: str) -> Optional[str]:
+    row = (
+        await conn.execute(
+            sa.select(parse_records.c.node_path).where(sa.cast(parse_records.c.id, sa.Text) == str(record_id))
+        )
+    ).first()
+    return None if row is None else node_or_root(row.node_path)
+
+
+async def _rewrite_request_node(conn: Any, rewrite_request_id: str) -> Optional[str]:
+    row = (
+        await conn.execute(
+            sa.select(parse_records.c.node_path)
+            .select_from(
+                petition_rewrite_requests.join(
+                    parse_records, petition_rewrite_requests.c.parse_record_id == parse_records.c.id
+                )
+            )
+            .where(sa.cast(petition_rewrite_requests.c.id, sa.Text) == str(rewrite_request_id))
+        )
+    ).first()
+    return None if row is None else node_or_root(row.node_path)
+
+
+async def parse_record_scope_guard(request: Request) -> None:
+    """App-wide dependency (ADR-006 D-P6-4): a route addressing a parse record (/api/history/{record_id}) or a
+    petition-assistance request (/api/.../{rewrite_request_id}) answers 404 unless that record's node is within the
+    token's scope.nodes. Runs after api_token_guard."""
+    params = request.path_params or {}
+    rewrite_id = params.get("rewrite_request_id")
+    record_id = params.get("record_id") if request.url.path.startswith("/api/history/") else None
+    if not rewrite_id and not record_id:
+        return
+    principal = await platform_principal(request)
+    try:
+        engine = await get_engine()
+        async with engine.connect() as conn:
+            if rewrite_id:
+                node = await _rewrite_request_node(conn, str(rewrite_id))
+            else:
+                node = await _parse_record_node(conn, str(record_id))
+    except Exception:
+        node = None  # malformed id or database error: the route handles it; scope cannot be proven, so deny below
+        if rewrite_id:
+            return  # the route validates the uuid and answers 400/404 itself
+    if node is None or not is_within_scope(node, principal):
+        if rewrite_id:
+            raise _rewrite_error(404, "REWRITE_REQUEST_NOT_FOUND", "Rewrite request not found.", "rewrite_request_id")
+        raise HTTPException(status_code=404, detail="Record not found.")
+
+
 async def save_parse_record(
     file_name: str,
     content: bytes,
     parsed_output: object,
     detected_format: str,
+    node_path: str = TENANT_ROOT,
 ) -> str:
     record_id = str(uuid.uuid4())
     safe_name = Path(file_name or "document").name or "document"
@@ -495,6 +573,7 @@ async def save_parse_record(
                     document_format=detected_format,
                     completeness_score=_extract_completeness_score(parsed_output),
                     kis_index_status="pending",
+                    node_path=node_path or TENANT_ROOT,
                 )
                 .returning(parse_records.c.id)
             )
@@ -940,6 +1019,7 @@ async def lifespan(app_instance: FastAPI):
         _dashboard_worker_stop = None
         _dashboard_worker_wakeup = None
     await dispose_engine()
+    shutdown_telemetry()
 
 
 # Every /api route requires the platform access token (ADR-006 D-P6-3); IQW has no sign-in of its own.
@@ -947,7 +1027,7 @@ app = FastAPI(
     title="ADS Complaint Analyser",
     version="1.1.0",
     lifespan=lifespan,
-    dependencies=[Depends(api_token_guard)],
+    dependencies=[Depends(api_token_guard), Depends(parse_record_scope_guard)],
 )
 install_platform_token(app)
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -975,6 +1055,9 @@ if _CORS_ORIGINS:
         allow_headers=["Authorization", "Content-Type"],
         allow_credentials=True,
     )
+
+# ADR-006 D-P6-4 (CF-TRACE): inbound/outbound W3C trace context, OTLP export when configured, X-Correlation-Id.
+setup_telemetry(app)
 
 # Simple in-process rate limiter for write endpoints (per-IP, sliding window).
 _RATE_LIMIT_MAX = int(os.getenv("RATE_LIMIT_RPM", "30"))
@@ -1048,50 +1131,9 @@ async def ready() -> JSONResponse:
 @app.get("/health")
 @app.get("/api/health")
 async def health() -> JSONResponse:
-    status_code = 200
-
-    try:
-        config = get_doc_ai_config()
-        document_ai_status = "ok"
-    except RuntimeError:
-        config = {
-            "DOC_AI_LOCATION": None,
-            "DOC_AI_FIELD_MASK": None,
-        }
-        document_ai_status = "error"
-        status_code = 503
-
-    database_health = await get_database_health()
-    if database_health["status"] != "ok":
-        status_code = 503
-
-    translation_config = get_translation_config()
-    return JSONResponse(
-        status_code=status_code,
-        content={
-            "status": "ok" if status_code == 200 else "error",
-            "parser_mode": "police_complaint",
-            "auth_required": True,
-            "document_ai_status": document_ai_status,
-            "location": config["DOC_AI_LOCATION"],
-            "field_mask": config["DOC_AI_FIELD_MASK"],
-            "database_status": database_health["status"],
-            "database_table_ready": database_health["table_ready"],
-            "translation_enabled": translation_config["enabled"],
-            "translation_provider": translation_config["provider"],
-            "translation_fallback_provider": translation_config["fallback_provider"],
-            "translation_target_language": translation_config["target_language"],
-            "openai_translation_enabled": translation_config["openai_enabled"],
-            "openai_translation_model": translation_config["openai_model"],
-            "openai_api_key_configured": translation_config["openai_api_key_configured"],
-            "gemini_translation_enabled": translation_config["gemini_enabled"],
-            "gemini_api_key_configured": translation_config["gemini_api_key_configured"],
-            "translation_refinement_enabled": translation_config["refinement_enabled"],
-            "translation_refinement_provider": translation_config["refinement_provider"],
-            "translation_refinement_model": translation_config["refinement_model"],
-            "translation_qe_enabled": translation_config["quality_estimation_enabled"],
-        },
-    )
+    """Liveness only (ADR-006 D-P6-4, CF-HEALTH): the process answers. No configuration, flags or dependency state;
+    readiness (database, OCR configuration) is GET /ready."""
+    return JSONResponse(status_code=200, content={"status": "ok"}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/parse")
@@ -1155,6 +1197,7 @@ async def parse_uploaded_file(
                 content=content,
                 parsed_output=parsed_output,
                 detected_format=document_format,
+                node_path=home_node(_request_principal(request)),
             )
         except Exception as exc:
             logger.exception("Failed to persist parse record to database")
@@ -1227,6 +1270,23 @@ async def parse_uploaded_file_stream(
             status_code=413,
             detail=f"Uploaded file exceeds the {max_mb} MB size limit.",
         )
+
+    # ADR-006 D-P6-4: a parse tied to a case needs that case within the caller's scope.
+    if case_document_id and not case_id:
+        from models import CaseDocument as _CaseDocument
+
+        factory = await get_session_factory()
+        async with factory() as session:
+            linked_doc = await session.get(_CaseDocument, case_document_id)
+            case_id = linked_doc.case_id if linked_doc is not None else None
+            if linked_doc is None:
+                raise HTTPException(status_code=404, detail="Case document not found.")
+    if case_id:
+        from cases import ensure_case_access
+
+        factory = await get_session_factory()
+        async with factory() as session:
+            await ensure_case_access(case_id, _request_principal(request), session)
 
     # Create CaseDocument BEFORE the pipeline so it appears in case doc list immediately
     created_case_document_id: Optional[str] = None
@@ -1331,6 +1391,7 @@ async def parse_uploaded_file_stream(
                 content=content,
                 parsed_output=parsed_output,
                 detected_format=document_format,
+                node_path=home_node(_request_principal(request)),
             )
         except Exception:
             logger.exception("Failed to persist parse record to database")
@@ -1342,10 +1403,11 @@ async def parse_uploaded_file_stream(
             try:
                 engine = await get_engine()
                 async with engine.begin() as conn:
+                    case_node = await _case_node_path(conn, case_id)
                     await conn.execute(
                         parse_records.update()
                         .where(parse_records.c.id == record_id)
-                        .values(case_id=case_id)
+                        .values(case_id=case_id, node_path=case_node or TENANT_ROOT)
                     )
             except Exception:
                 logger.warning("Failed to link parse record %s to case %s", record_id, case_id, exc_info=True)
@@ -1570,6 +1632,7 @@ async def _resolve_rewrite_parse_record(conn: Any, record_or_document_id: str) -
             file_storage_provider=doc.get("file_storage_provider"),
             file_sha256=doc.get("sha256_hash"),
             case_id=doc.get("case_id"),
+            node_path=(await _case_node_path(conn, doc.get("case_id"))) or TENANT_ROOT,
             parsed_output=enriched_output,
             document_format=document_format,
             completeness_score=_extract_completeness_score(enriched_output),
@@ -1846,6 +1909,13 @@ async def create_rewrite_request(
                 "parse_record_id",
             )
         parse_record_id = str(record.get("id"))
+        if not is_within_scope(await _parse_record_node(conn, parse_record_id), _request_principal(request)):
+            raise _rewrite_error(
+                404,
+                "PARSE_RECORD_NOT_FOUND",
+                "Parse record or parsed case document not found.",
+                "parse_record_id",
+            )
 
         active = await _fetch_one_mapping(
             conn,
@@ -2828,13 +2898,24 @@ async def create_rewrite_pilot_evaluation(
 
 @app.get("/api/rewrite-pilot/report")
 async def get_rewrite_pilot_report(
+    request: Request,
     _current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     engine = await get_engine()
+    in_scope_requests = (
+        sa.select(petition_rewrite_requests.c.id)
+        .select_from(
+            petition_rewrite_requests.join(parse_records, petition_rewrite_requests.c.parse_record_id == parse_records.c.id)
+        )
+        .where(scope_clause(parse_records.c.node_path, _request_principal(request)))
+    )
     async with engine.connect() as conn:
         rows = await _fetch_all_mappings(
             conn,
-            sa.select(*petition_pilot_evaluations.c).order_by(petition_pilot_evaluations.c.created_at.desc()).limit(500),
+            sa.select(*petition_pilot_evaluations.c)
+            .where(petition_pilot_evaluations.c.rewrite_request_id.in_(in_scope_requests))
+            .order_by(petition_pilot_evaluations.c.created_at.desc())
+            .limit(500),
         )
     return JSONResponse(content=summarize_pilot_metrics(rows))
 
@@ -2976,6 +3057,7 @@ async def accept_rewrite_request(
 
 @app.get("/api/history")
 async def list_history(
+    request: Request,
     _current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     """Return all parse records (metadata + gaps only, no blobs or full JSON)."""
@@ -2995,8 +3077,11 @@ async def list_history(
                 parse_records.c.parsed_output["fir_draft"]["proposed_bns_sections"].label("bns_sections"),
                 parse_records.c.parsed_output["fir_draft"]["occurrence"]["date"].label("occurrence_date"),
                 parse_records.c.created_at,
+                parse_records.c.node_path,
                 *kis_record_projection(),
-            ).order_by(parse_records.c.created_at.desc())
+            )
+            .where(scope_clause(parse_records.c.node_path, _request_principal(request)))
+            .order_by(parse_records.c.created_at.desc())
         )
         records = [
             {
@@ -3012,6 +3097,7 @@ async def list_history(
                 "bns_sections": row.bns_sections,
                 "occurrence_date": row.occurrence_date,
                 "created_at": row.created_at.isoformat() if row.created_at else None,
+                "node_path": row.node_path,
                 **kis_record_payload(row),
             }
             for row in rows
@@ -3125,17 +3211,18 @@ async def clear_history(
     request: Request,
     _current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
-    """Delete all parse records."""
+    """Delete all parse records within the caller's scope."""
     _check_rate_limit(_get_client_ip(request))
+    in_scope = scope_clause(parse_records.c.node_path, _request_principal(request))
     engine = await get_engine()
     async with engine.begin() as conn:
-        existing = await conn.execute(sa.select(parse_records.c.file_storage_uri))
+        existing = await conn.execute(sa.select(parse_records.c.file_storage_uri).where(in_scope))
         storage_uris = []
         for row in existing:
             uri = getattr(row, "file_storage_uri", None)
             if isinstance(uri, str) and uri:
                 storage_uris.append(uri)
-        result = await conn.execute(parse_records.delete())
+        result = await conn.execute(parse_records.delete().where(in_scope))
     for uri in storage_uris:
         await delete_object(uri)
     return JSONResponse(content={"deleted_count": result.rowcount})

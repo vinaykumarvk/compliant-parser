@@ -37,6 +37,8 @@ class Base(DeclarativeBase):
 
 from sqlalchemy import event  # noqa: E402
 
+from scope import station_node_path  # noqa: E402
+
 
 @event.listens_for(Base, "init", propagate=True)
 def _apply_column_defaults(target: Any, args: Any, kwargs: dict) -> None:
@@ -300,6 +302,10 @@ class PoliceStation(AuditMixin, Base):
     zone: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
     city: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
     state: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
+    # ADR-006 D-P6-4: the station's platform hierarchy node (data/iqw-station-nodes.json; unmapped -> tenant root).
+    node_path: Mapped[str] = mapped_column(
+        sa.String, nullable=False, server_default=sa.text("'ap'"), index=True,
+    )
     is_active: Mapped[bool] = mapped_column(
         sa.Boolean, default=True, nullable=False,
     )
@@ -307,6 +313,13 @@ class PoliceStation(AuditMixin, Base):
     # relationships
     users: Mapped[List[User]] = relationship(back_populates="police_station")
     cases: Mapped[List[Case]] = relationship(back_populates="police_station")
+
+
+@event.listens_for(PoliceStation, "before_insert")
+def _station_node_from_mapping(_mapper: Any, _connection: Any, target: PoliceStation) -> None:
+    """A new station without an explicit node takes its node from the committed mapping (unmapped: tenant root)."""
+    if not target.node_path:
+        target.node_path = station_node_path(target.id)
 
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
+import sqlalchemy as sa
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,6 +41,7 @@ from ai_workflows import (
 from cases import (
     create_case,
     ensure_case_access,
+    ensure_station_in_scope,
     generate_case_identifiers,
     get_case,
     get_lifecycle_map,
@@ -77,6 +79,7 @@ from auth import (
 )
 from database import get_db, get_engine, parse_records
 from platform_token import platform_principal
+from scope import TENANT_ROOT, is_within_scope, scope_clause, scoped_case_ids_select
 from models import User
 
 
@@ -430,7 +433,7 @@ async def kis_indexing_records_endpoint(
     from kis_indexing_status import kis_index_status_counts, list_kis_indexing_records
 
     return {
-        "items": await list_kis_indexing_records(limit=limit),
+        "items": await list_kis_indexing_records(limit=limit, scope=current_user),
         "counts": await kis_index_status_counts(),
     }
 
@@ -568,7 +571,7 @@ async def reindex_kis_parse_record_endpoint(
                 parse_records.c.file_name,
                 parse_records.c.document_format,
                 parse_records.c.parsed_output,
-            ).where(parse_records.c.id == record_id)
+            ).where(parse_records.c.id == record_id, scope_clause(parse_records.c.node_path, current_user))
         )
         record = result.first()
     if record is None:
@@ -694,7 +697,12 @@ async def ai_review_queue_endpoint(
     """Dedicated AI Admin uncertainty queue sorted by severity."""
     from models import AIAnalysisResult
 
-    result = await db.execute(select(AIAnalysisResult).where(AIAnalysisResult.has_uncertainty_flag == True))  # noqa: E712
+    in_scope = AIAnalysisResult.case_id.in_(scoped_case_ids_select(current_user))
+    if is_within_scope(TENANT_ROOT, current_user):
+        in_scope = in_scope | AIAnalysisResult.case_id.is_(None)
+    result = await db.execute(
+        select(AIAnalysisResult).where(AIAnalysisResult.has_uncertainty_flag == True, in_scope)  # noqa: E712
+    )
     severity_order = {"High": 0, "Medium": 1, "Low": 2}
     items = []
     for row in result.scalars().all():
@@ -1031,6 +1039,7 @@ async def create_case_endpoint(
 ) -> dict:
     """Create a new case."""
     data = body.model_dump(exclude_none=True)
+    await ensure_station_in_scope(data.get("police_station_id"), user, db)
     result = await create_case(data, user["sub"], db)
     return result
 
@@ -1059,7 +1068,7 @@ async def list_cases_endpoint(
         filters["date_from"] = date_from
     if date_to:
         filters["date_to"] = date_to
-    return await list_cases(user["sub"], user["role"], filters, db=db)
+    return await list_cases(user, filters, db=db)
 
 
 @cases_router.get("/lifecycle")
@@ -1086,6 +1095,7 @@ async def case_number_preview_endpoint(
     user: dict = Depends(require_auth),
 ) -> dict:
     """Return the next station-scoped case number and registration date."""
+    await ensure_station_in_scope(police_station_id, user, db)
     return await generate_case_identifiers(
         police_station_id=police_station_id,
         case_type=case_type,
@@ -1139,6 +1149,7 @@ async def update_case_endpoint(
     """Update a case."""
     await ensure_case_access(case_id, user, db)
     data = body.model_dump(exclude_none=True)
+    await ensure_station_in_scope(data.get("police_station_id"), user, db)
     result = await update_case(case_id, data, user["sub"], db)
     return result
 
@@ -3027,6 +3038,58 @@ class AIQueryRequest(BaseModel):
     case_id: Optional[str] = None
 
 
+_CASE_RECORD_URI_PREFIX = "complaint-parser://history/"
+
+
+def _scoped_fetch_k(top_k: int) -> int:
+    """Over-fetch from the cases KB so that dropping out-of-scope hits still leaves up to top_k results."""
+    return max(1, min(int(top_k or 5) * 4, 50))
+
+
+def _kb_item_record_id(item: Any) -> Optional[str]:
+    if not isinstance(item, dict):
+        return None
+    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    rid = item.get("complaint_parser_record_id") or meta.get("complaint_parser_record_id")
+    if rid:
+        return str(rid)
+    for key in ("source_uri", "citation", "uri"):
+        uri = item.get(key) or meta.get(key)
+        if isinstance(uri, str) and uri.startswith(_CASE_RECORD_URI_PREFIX):
+            return uri[len(_CASE_RECORD_URI_PREFIX):].split("/", 1)[0].split("?", 1)[0] or None
+    return None
+
+
+async def _scope_case_kb_results(results: Any, user: dict, top_k: int) -> Any:
+    """Keep only cases-KB hits whose parse record is within the token's scope (ADR-006 D-P6-4). A hit that cannot be
+    tied to a parse record is dropped (fail closed)."""
+    if isinstance(results, list):
+        container, key, items = None, None, results
+    elif isinstance(results, dict):
+        key = next((k for k in ("items", "results") if isinstance(results.get(k), list)), None)
+        if key is None:
+            return {**results, "items": []}
+        container, items = results, results[key]
+    else:
+        return []
+    ids = {rid for rid in (_kb_item_record_id(item) for item in items) if rid}
+    visible: set[str] = set()
+    if ids:
+        engine = await get_engine()
+        async with engine.connect() as conn:
+            rows = await conn.execute(
+                select(parse_records.c.id).where(
+                    sa.cast(parse_records.c.id, sa.Text).in_(sorted(ids)),
+                    scope_clause(parse_records.c.node_path, user),
+                )
+            )
+            visible = {str(row.id) for row in rows}
+    kept = [item for item in items if _kb_item_record_id(item) in visible][: max(1, int(top_k or 5))]
+    if container is None:
+        return kept
+    return {**container, key: kept}
+
+
 @knowledge_router.post("/policy/search")
 async def knowledge_policy_search(
     body: KnowledgeSearchRequest,
@@ -3061,7 +3124,8 @@ async def knowledge_cases_search(
         raise_api_error(ErrorCode.SERVICE_UNAVAILABLE, "Cases knowledge base is not configured.")
     try:
         client = get_kis_client(KB_CASES)
-        results = client.hybrid_search(body.query, top_k=body.top_k)
+        results = client.hybrid_search(body.query, top_k=_scoped_fetch_k(body.top_k))
+        results = await _scope_case_kb_results(results, current_user, body.top_k)
         return {"kb": "cases", "query": body.query, "results": results}
     except KISUnavailable as exc:
         raise_api_error(ErrorCode.SERVICE_UNAVAILABLE, f"Cases KB unavailable: {exc}")
@@ -3119,7 +3183,11 @@ async def knowledge_ai_query(
     # Step 1: Search the KB for relevant context
     try:
         client = get_kis_client(kb_name)
-        search_results = client.hybrid_search(body.query, top_k=body.top_k)
+        if kb_name == KB_CASES:
+            search_results = client.hybrid_search(body.query, top_k=_scoped_fetch_k(body.top_k))
+            search_results = await _scope_case_kb_results(search_results, current_user, body.top_k)
+        else:
+            search_results = client.hybrid_search(body.query, top_k=body.top_k)
     except KISUnavailable as exc:
         raise_api_error(ErrorCode.SERVICE_UNAVAILABLE, f"{kb_name.title()} KB unavailable: {exc}")
     except KISClientError as exc:
@@ -3156,7 +3224,8 @@ async def knowledge_ai_query(
     case_context = ""
     if body.case_id and kb_name == KB_CASES:
         try:
-            case = await get_case(body.case_id, current_user, db)
+            await ensure_case_access(body.case_id, current_user, db)
+            case = await get_case(body.case_id, db)
             if case:
                 case_context = (
                     f"\nCase context: Crime No {case.get('crime_no', 'N/A')}, "
@@ -3164,6 +3233,8 @@ async def knowledge_ai_query(
                     f"Status: {case.get('status', 'N/A')}, "
                     f"Facts: {(case.get('brief_facts') or 'N/A')[:500]}"
                 )
+        except HTTPException:
+            raise
         except Exception:
             pass  # Case context is optional
 
@@ -3304,7 +3375,7 @@ async def batch_reparse_endpoint(
                     parse_records.c.file_name,
                     parse_records.c.file_storage_uri,
                 )
-                .where(parse_records.c.file_storage_uri.isnot(None))
+                .where(parse_records.c.file_storage_uri.isnot(None), scope_clause(parse_records.c.node_path, current_user))
                 .order_by(parse_records.c.created_at.asc())
                 .limit(limit)
             )
@@ -3405,7 +3476,7 @@ async def batch_re_enrich_checklist_endpoint(
                     parse_records.c.id,
                     parse_records.c.parsed_output,
                 )
-                .where(parse_records.c.parsed_output.isnot(None))
+                .where(parse_records.c.parsed_output.isnot(None), scope_clause(parse_records.c.node_path, current_user))
                 .order_by(parse_records.c.created_at.asc())
                 .limit(limit)
             )
@@ -3472,7 +3543,7 @@ async def batch_enrich_bns_endpoint(
                     parse_records.c.id,
                     parse_records.c.parsed_output,
                 )
-                .where(parse_records.c.parsed_output.isnot(None))
+                .where(parse_records.c.parsed_output.isnot(None), scope_clause(parse_records.c.node_path, current_user))
                 .order_by(parse_records.c.created_at.asc())
                 .limit(limit)
             )

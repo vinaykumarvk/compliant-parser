@@ -73,7 +73,7 @@ scope:
   cases:
     - { name: station,  roles: [SHO],            nodes: [ap.d01.s011], expect_ids: [kit-case-station] }
     - { name: district, roles: [Zone_Officer],   nodes: [ap.d01],      expect_ids: [kit-case-station, kit-case-district] }
-    - { name: state,    roles: [Senior_Command], nodes: [ap],          expect_ids: [kit-case-station, kit-case-district, kit-case-state] }
+    - { name: state,    roles: [Senior_Command], nodes: [ap],          expect_ids: [kit-case-station, kit-case-district, kit-case-state, kit-case-other] }
     - { name: other,    roles: [Zone_Officer],   nodes: [ap.d09],      expect_ids: [] }
 
 audit:

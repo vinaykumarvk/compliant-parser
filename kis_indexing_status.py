@@ -448,18 +448,24 @@ async def requeue_failed_kis_indexing(limit: int = 100) -> int:
         return int(update_result.rowcount or 0)
 
 
-async def list_kis_indexing_records(limit: int = 50) -> list[dict[str, Any]]:
+async def list_kis_indexing_records(limit: int = 50, scope: Any = None) -> list[dict[str, Any]]:
+    """Recent parse records with their KIS state; with ``scope`` (a principal or node list) only records in scope."""
+    from scope import scope_clause
+
     bounded_limit = max(1, min(int(limit or 50), 200))
     engine = await get_engine()
     async with engine.connect() as conn:
+        stmt = sa.select(
+            parse_records.c.id,
+            parse_records.c.file_name,
+            parse_records.c.document_format,
+            parse_records.c.created_at,
+            *kis_record_projection(),
+        )
+        if scope is not None:
+            stmt = stmt.where(scope_clause(parse_records.c.node_path, scope))
         rows = await conn.execute(
-            sa.select(
-                parse_records.c.id,
-                parse_records.c.file_name,
-                parse_records.c.document_format,
-                parse_records.c.created_at,
-                *kis_record_projection(),
-            )
+            stmt
             .order_by(parse_records.c.created_at.desc())
             .limit(bounded_limit)
         )

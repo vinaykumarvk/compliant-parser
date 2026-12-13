@@ -32,6 +32,8 @@ parse_records = sa.Table(
     sa.Column("file_sha256", sa.Text, nullable=True),
     sa.Column("case_id", sa.Text, nullable=True),
     sa.Column("created_by", sa.Text, nullable=True),
+    # ADR-006 D-P6-4: the record's hierarchy node (its case's station node, else the uploader's node).
+    sa.Column("node_path", sa.Text, nullable=False, server_default=sa.text("'ap'")),
     sa.Column("parsed_output", JSONB, nullable=False),
     sa.Column("document_format", sa.Text, nullable=True),
     sa.Column("completeness_score", sa.Float, nullable=True),
