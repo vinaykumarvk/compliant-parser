@@ -65,9 +65,35 @@ class UserRoleConstraintMigrationTest(unittest.TestCase):
         for role in ("SHO", "Zone_Officer", "Senior_Command"):
             self.assertIn(f"'{role}'", add[0])
 
+    def test_widens_enum_columns_to_the_model_width(self):
+        conn = _FakePgConn()
+
+        async def _exists(conn_, table):
+            return table in ("users", "cases")
+
+        migrations._table_exists = _exists
+        asyncio.run(migrations._migration_enum_column_widths(conn))
+        from models import Base
+
+        role_w = Base.metadata.tables["users"].c["role"].type.length
+        status_w = Base.metadata.tables["cases"].c["status"].type.length
+        self.assertGreaterEqual(role_w, max(len(r.value) for r in UserRole))
+        self.assertGreaterEqual(role_w, len("Senior_Command"))
+        self.assertGreaterEqual(status_w, 20)
+        self.assertEqual(
+            conn.sql,
+            [
+                f"ALTER TABLE users ALTER COLUMN role TYPE VARCHAR({role_w})",
+                f"ALTER TABLE cases ALTER COLUMN status TYPE VARCHAR({status_w})",
+            ],
+        )
+        versions = [v for v, _ in migrations.MIGRATIONS]
+        self.assertGreater(versions.index("20261213_006_enum_column_widths"), versions.index("20261213_005_userrole_constraint"))
+
     def test_sqlite_is_left_alone(self):
         conn = _FakeSqliteConn()
         asyncio.run(migrations._migration_userrole_constraint(conn))
+        asyncio.run(migrations._migration_enum_column_widths(conn))
         self.assertEqual(conn.sql, [])
 
 
