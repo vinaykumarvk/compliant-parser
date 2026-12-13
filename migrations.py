@@ -687,6 +687,26 @@ async def _migration_audit_action_read(conn: AsyncConnection) -> None:
         sa.text(f"ALTER TABLE audit_logs ADD CONSTRAINT actiontypeenum CHECK (action_type IN ({values}))")
     )
 
+async def _migration_userrole_constraint(conn: AsyncConnection) -> None:
+    """ADR-006 P6 follow-up: users.role accepts every models.UserRole value. Production's CHECK constraint dates from
+    the first schema (IO, Clerk, AI_Admin, System_Admin); Senior_Command, Zone_Officer and SHO were added to the model
+    later without widening it, so the platform profile upsert of an SHO or senior officer failed with a CHECK
+    violation (HTTP 500 on every request). The non-native enum's CHECK constraint is rebuilt from models.UserRole."""
+    if conn.dialect.name != "postgresql" or not await _table_exists(conn, "users"):
+        return  # SQLite databases are created from the models, which already list every role
+    from models import UserRole
+
+    rows = await conn.execute(
+        sa.text(
+            "SELECT conname FROM pg_constraint WHERE conrelid = 'users'::regclass AND contype = 'c' "
+            "AND pg_get_constraintdef(oid) ILIKE '%role%'"
+        )
+    )
+    for (name,) in rows.fetchall():
+        await conn.execute(sa.text(f'ALTER TABLE users DROP CONSTRAINT IF EXISTS "{name}"'))
+    values = ", ".join("'" + member.value + "'" for member in UserRole)
+    await conn.execute(sa.text(f"ALTER TABLE users ADD CONSTRAINT userrole CHECK (role IN ({values}))"))
+
 MIGRATIONS: list[tuple[str, Migration]] = [
     ("20260504_001_parse_record_object_storage", _migration_parse_record_object_storage),
     ("20260504_002_case_document_object_storage", _migration_case_document_object_storage),
@@ -711,6 +731,7 @@ MIGRATIONS: list[tuple[str, Migration]] = [
     ("20261213_002_station_node_path", _migration_station_node_path),
     ("20261213_003_event_outbox", _migration_event_outbox),
     ("20261213_004_audit_action_read", _migration_audit_action_read),
+    ("20261213_005_userrole_constraint", _migration_userrole_constraint),
 ]
 
 
