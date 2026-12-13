@@ -7,7 +7,7 @@ These artifacts cover the private-cloud/on-prem deployment target called out by 
 Use `docker-compose.onprem.yml` to validate the runtime boundary with pgvector Postgres, MinIO, OpenSearch, Redis, self-hosted OCR, and self-hosted LLM endpoints:
 
 ```bash
-APP_ADMIN_PASSWORD=change-me \
+PLATFORM_TOKEN_JWKS_URL=https://platform.example.invalid/.well-known/jwks.json \
 APP_SESSION_SECRET=replace-with-a-long-random-secret \
 JWT_SECRET_KEY=replace-with-a-separate-long-random-secret \
 docker compose -f deploy/docker-compose.onprem.yml up --build

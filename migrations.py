@@ -576,6 +576,117 @@ async def _migration_section_recommendation_enhanced_fields(conn: AsyncConnectio
     await _add_column_if_missing(conn, "section_recommendations", "ingredient_mapping", "ingredient_mapping JSON")
 
 
+
+async def _migration_platform_profiles(conn: AsyncConnection) -> None:
+    """ADR-006 P6-03 (OD-1, D-P6-3): IQW signs nobody in. Users become profiles keyed by the platform username;
+    the local password column and the launch-nonce and support-request tables go."""
+    await conn.execute(sa.text("DROP TABLE IF EXISTS sso_launch_nonce"))
+    await conn.execute(sa.text("DROP TABLE IF EXISTS auth_support_requests"))
+    if not await _table_exists(conn, "users"):
+        return  # fresh database: models.User is created later without password_hash and with platform_username
+    if conn.dialect.name == "sqlite":
+        if "password_hash" in await _column_names(conn, "users"):
+            await conn.execute(sa.text("ALTER TABLE users DROP COLUMN password_hash"))
+    else:
+        await conn.execute(sa.text("ALTER TABLE users DROP COLUMN IF EXISTS password_hash"))
+    await _add_column_if_missing(conn, "users", "platform_username", "platform_username VARCHAR")
+    # Existing officers sign in to the platform with their employee id (scripts/import-iqw-users.mjs maps
+    # employee_id -> username), so the existing row stays their profile.
+    await conn.execute(
+        sa.text("UPDATE users SET platform_username = employee_id WHERE platform_username IS NULL AND employee_id IS NOT NULL")
+    )
+    await conn.execute(
+        sa.text("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_platform_username ON users (platform_username)")
+    )
+
+
+async def _migration_station_node_path(conn: AsyncConnection) -> None:
+    """ADR-006 P6-04 (D-P6-4): every police station carries its platform hierarchy node, filled from the committed
+    mapping data/iqw-station-nodes.json; an unmapped station gets the tenant root 'ap' (state-level tokens only).
+    Parse records get a node too: their case's station node, else the tenant root."""
+    from scope import TENANT_ROOT, station_node_mapping
+
+    if await _table_exists(conn, "police_stations"):
+        await _add_column_if_missing(conn, "police_stations", "node_path", "node_path VARCHAR NOT NULL DEFAULT 'ap'")
+        await conn.execute(
+            sa.text("UPDATE police_stations SET node_path = :root WHERE node_path IS NULL OR node_path = ''"),
+            {"root": TENANT_ROOT},
+        )
+        for station_id, node_path in sorted(station_node_mapping().items()):
+            await conn.execute(
+                sa.text("UPDATE police_stations SET node_path = :node WHERE id = :id"),
+                {"node": node_path, "id": station_id},
+            )
+        await conn.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_police_stations_node_path ON police_stations(node_path)"))
+    if await _table_exists(conn, "parse_records"):
+        await _add_column_if_missing(conn, "parse_records", "node_path", "node_path TEXT NOT NULL DEFAULT 'ap'")
+        if await _table_exists(conn, "cases") and await _table_exists(conn, "police_stations"):
+            await conn.execute(
+                sa.text(
+                    "UPDATE parse_records SET node_path = ("
+                    "SELECT ps.node_path FROM cases c JOIN police_stations ps ON ps.id = c.police_station_id "
+                    "WHERE c.id = parse_records.case_id) "
+                    "WHERE case_id IS NOT NULL AND EXISTS ("
+                    "SELECT 1 FROM cases c JOIN police_stations ps ON ps.id = c.police_station_id "
+                    "WHERE c.id = parse_records.case_id)"
+                )
+            )
+        await conn.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_parse_records_node_path ON parse_records(node_path)"))
+
+
+async def _migration_event_outbox(conn: AsyncConnection) -> None:
+    """ADR-006 P6-05 (D-P6-5): the transactional outbox. Platform events (audit.event.v1) are inserted in the same
+    transaction as the audit row they describe; the relay (event_outbox.py) publishes committed rows to Pub/Sub."""
+    if conn.dialect.name == "postgresql":
+        json_type, ts_type = "JSONB", "TIMESTAMP WITH TIME ZONE"
+    else:
+        json_type, ts_type = "JSON", "TIMESTAMP"
+    await conn.execute(
+        sa.text(
+            "CREATE TABLE IF NOT EXISTS event_outbox ("
+            "id VARCHAR(36) PRIMARY KEY, "
+            "topic TEXT NOT NULL, "
+            "event_key TEXT NOT NULL, "
+            "ordering_key TEXT NOT NULL, "
+            f"envelope {json_type} NOT NULL, "
+            f"created_at {ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            f"published_at {ts_type} NULL, "
+            "attempts INTEGER NOT NULL DEFAULT 0, "
+            "last_error TEXT NULL, "
+            "CONSTRAINT uq_event_outbox_topic_key UNIQUE (topic, event_key))"
+        )
+    )
+    if conn.dialect.name == "postgresql":
+        await conn.execute(
+            sa.text(
+                "CREATE INDEX IF NOT EXISTS ix_event_outbox_pending ON event_outbox (created_at, id) "
+                "WHERE published_at IS NULL"
+            )
+        )
+    else:
+        await conn.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_event_outbox_pending ON event_outbox (published_at, created_at)"))
+
+
+async def _migration_audit_action_read(conn: AsyncConnection) -> None:
+    """ADR-006 P6-05 (D-P6-5): audit_logs.action_type accepts 'Read' (reads of a complaint's personal details and
+    denied reads are audited). The non-native enum's CHECK constraint is rebuilt from models.ActionTypeEnum."""
+    if conn.dialect.name != "postgresql" or not await _table_exists(conn, "audit_logs"):
+        return  # SQLite databases are created from the models, which already list Read
+    from models import ActionTypeEnum
+
+    rows = await conn.execute(
+        sa.text(
+            "SELECT conname FROM pg_constraint WHERE conrelid = 'audit_logs'::regclass AND contype = 'c' "
+            "AND pg_get_constraintdef(oid) ILIKE '%action_type%'"
+        )
+    )
+    for (name,) in rows.fetchall():
+        await conn.execute(sa.text(f'ALTER TABLE audit_logs DROP CONSTRAINT IF EXISTS "{name}"'))
+    values = ", ".join("'" + member.name + "'" for member in ActionTypeEnum)
+    await conn.execute(
+        sa.text(f"ALTER TABLE audit_logs ADD CONSTRAINT actiontypeenum CHECK (action_type IN ({values}))")
+    )
+
 MIGRATIONS: list[tuple[str, Migration]] = [
     ("20260504_001_parse_record_object_storage", _migration_parse_record_object_storage),
     ("20260504_002_case_document_object_storage", _migration_case_document_object_storage),
@@ -596,6 +707,10 @@ MIGRATIONS: list[tuple[str, Migration]] = [
     ("20260506_005_petition_checklist_intelligence", _migration_petition_checklist_intelligence),
     ("20260506_006_case_petition_analysis", _migration_case_petition_analysis),
     ("20260507_001_section_recommendation_enhanced_fields", _migration_section_recommendation_enhanced_fields),
+    ("20261213_001_platform_profiles", _migration_platform_profiles),
+    ("20261213_002_station_node_path", _migration_station_node_path),
+    ("20261213_003_event_outbox", _migration_event_outbox),
+    ("20261213_004_audit_action_read", _migration_audit_action_read),
 ]
 
 

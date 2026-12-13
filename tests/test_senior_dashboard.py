@@ -72,6 +72,7 @@ class SeniorDashboardTestCase(AsyncTestCase):
             zone="central",
             city="Hyderabad",
             state="Telangana",
+            node_path="ap.d01.s011",
         )
         admin = User(
             id="admin",
@@ -189,7 +190,8 @@ class SeniorDashboardTestCase(AsyncTestCase):
             usage,
         ):
             self.db.add(item)
-        return {"sub": "admin", "role": "System_Admin"}, {"sub": "io1", "role": "IO"}
+        state = {"tenant": "ap", "nodes": ["ap"]}  # ADR-006 D-P6-4: dashboards are limited to the token's scope.nodes
+        return {"sub": "admin", "role": "System_Admin", "scope": state}, {"sub": "io1", "role": "IO", "scope": state}
 
     def _filters(self):
         return normalize_filters(period="custom", date_from="2026-04-01", date_to="2026-05-05")
@@ -293,13 +295,19 @@ class SeniorDashboardTestCase(AsyncTestCase):
 
     async def test_senior_sho_zone_and_self_view_scopes(self):
         admin, io_user = self._seed_dashboard_data()
-        sho = {"sub": "sho1", "role": "SHO", "police_station_id": "ps_abids"}
-        zone = {"sub": "zone1", "role": "Zone_Officer", "jurisdiction_ids": ["central"]}
+        # Scope comes from the token (ADR-006 D-P6-4), never from users.police_station_id / jurisdiction_ids.
+        sho = {"sub": "sho1", "role": "SHO", "scope": {"tenant": "ap", "nodes": ["ap.d01.s011"]}}
+        zone = {"sub": "zone1", "role": "Zone_Officer", "scope": {"tenant": "ap", "nodes": ["ap.d01"]}}
+        other_zone = {"sub": "zone2", "role": "Zone_Officer", "scope": {"tenant": "ap", "nodes": ["ap.d09"]}}
+        legacy_zone = {"sub": "zone3", "role": "Zone_Officer", "jurisdiction_ids": ["central"]}
 
         self.assertEqual((await overview_metrics(self.db, admin, self._filters()))["kpis"]["cases_created"], 2)
-        self.assertEqual((await overview_metrics(self.db, sho, self._filters()))["filters"]["police_station_id"], "ps_abids")
-        self.assertEqual((await overview_metrics(self.db, zone, self._filters()))["filters"]["zone"], "central")
+        self.assertEqual((await overview_metrics(self.db, sho, self._filters()))["kpis"]["cases_created"], 2)
+        self.assertEqual((await overview_metrics(self.db, zone, self._filters()))["kpis"]["cases_created"], 2)
+        self.assertEqual((await overview_metrics(self.db, other_zone, self._filters()))["kpis"]["cases_created"], 0)
         self.assertEqual((await overview_metrics(self.db, io_user, self._filters()))["filters"]["io_id"], "io1")
+        with self.assertRaises(DashboardAuthorizationError):
+            await overview_metrics(self.db, legacy_zone, self._filters())  # no token nodes: no fail-open
 
         with self.assertRaises(DashboardAuthorizationError):
             await overview_metrics(

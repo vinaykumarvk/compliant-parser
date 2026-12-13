@@ -2,15 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import base64
 import hashlib
-import hmac
 import io
 import json as _json
 import logging
 import os
 import queue
-import secrets
 import socket
 import time
 import urllib.error
@@ -28,7 +25,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from starlette.middleware.sessions import SessionMiddleware
+
+from platform_token import api_token_guard, platform_principal
+from scope import TENANT_ROOT, home_node, is_within_scope, node_or_root, scope_clause
+from platform_token import install as install_platform_token
+from telemetry import setup_telemetry, shutdown_telemetry
+from audit import note_record_node
+from event_outbox import start_relay as start_event_relay, stop_relay as stop_event_relay
 
 from complaint_parsing import (
     _build_openai_ssl_context,
@@ -40,7 +43,6 @@ from complaint_parsing import (
     process_document_bytes,
 )
 from database import (
-    auth_support_requests,
     dispose_engine,
     generated_petition_drafts,
     get_database_health,
@@ -117,7 +119,6 @@ def _detect_mime_type(filename: str, content_type: str) -> str | None:
     return None
 
 _INDEX_HTML = (Path(__file__).resolve().parent / "index.html").read_text(encoding="utf-8")
-_AUTH_SESSION_USER_KEY = "authenticated_user"
 
 
 def _clean_env_value(value: str | None) -> str | None:
@@ -153,39 +154,7 @@ def _get_max_upload_bytes(default_bytes: int = 15 * 1024 * 1024) -> int:
         return default_bytes
 
 
-def get_auth_config() -> dict[str, str | bool]:
-    config = {
-        "username": _get_env("APP_ADMIN_USERNAME"),
-        "password": _get_env("APP_ADMIN_PASSWORD"),
-        "session_secret": _get_env("APP_SESSION_SECRET"),
-        "session_https_only": _is_env_true("APP_SESSION_HTTPS_ONLY", False),
-    }
-
-    missing = [
-        key
-        for key, env_name in (
-            ("username", "APP_ADMIN_USERNAME"),
-            ("password", "APP_ADMIN_PASSWORD"),
-            ("session_secret", "APP_SESSION_SECRET"),
-        )
-        if not config[key]
-    ]
-    if missing:
-        env_names = {
-            "username": "APP_ADMIN_USERNAME",
-            "password": "APP_ADMIN_PASSWORD",
-            "session_secret": "APP_SESSION_SECRET",
-        }
-        raise RuntimeError(
-            "Missing environment variables: "
-            + ", ".join(env_names[key] for key in missing)
-        )
-    return config
-
-
 MAX_PARSE_UPLOAD_BYTES = _get_max_upload_bytes()
-_AUTH_CONFIG = get_auth_config()
-_support_request_store: list[dict[str, Any]] = []
 
 
 def get_doc_ai_config() -> dict[str, str | None]:
@@ -495,12 +464,85 @@ def _is_invalid_input_error(exc: Exception) -> bool:
     )
 
 
-def _require_authenticated_session(request: Request) -> str:
-    username = request.session.get(_AUTH_SESSION_USER_KEY)
-    expected_username = _AUTH_CONFIG["username"]
-    if not isinstance(username, str) or username != expected_username:
-        raise HTTPException(status_code=401, detail="Authentication required.")
-    return username
+async def _require_platform_user(principal: dict = Depends(platform_principal)) -> str:
+    """The verified platform caller's username (ADR-006 D-P6-3); IQW keeps no session of its own."""
+    return str(principal["preferred_username"])
+
+
+def _request_principal(request: Request) -> dict:
+    """The verified platform caller of this /api request (set by platform_token.api_token_guard)."""
+    principal = getattr(request.state, "platform_principal", None)
+    return principal if isinstance(principal, dict) else {}
+
+
+async def _case_node_path(conn: Any, case_id: Optional[str]) -> Optional[str]:
+    """Node of a case (its station's node, else the tenant root); None when the case does not exist."""
+    if not case_id:
+        return None
+    row = (
+        await conn.execute(
+            sa.text(
+                "SELECT ps.node_path AS node_path, c.id AS id FROM cases c "
+                "LEFT JOIN police_stations ps ON ps.id = c.police_station_id WHERE c.id = :id"
+            ),
+            {"id": str(case_id)},
+        )
+    ).first()
+    if row is None:
+        return None
+    return node_or_root(row.node_path)
+
+
+async def _parse_record_node(conn: Any, record_id: str) -> Optional[str]:
+    row = (
+        await conn.execute(
+            sa.select(parse_records.c.node_path).where(sa.cast(parse_records.c.id, sa.Text) == str(record_id))
+        )
+    ).first()
+    return None if row is None else node_or_root(row.node_path)
+
+
+async def _rewrite_request_node(conn: Any, rewrite_request_id: str) -> Optional[str]:
+    row = (
+        await conn.execute(
+            sa.select(parse_records.c.node_path)
+            .select_from(
+                petition_rewrite_requests.join(
+                    parse_records, petition_rewrite_requests.c.parse_record_id == parse_records.c.id
+                )
+            )
+            .where(sa.cast(petition_rewrite_requests.c.id, sa.Text) == str(rewrite_request_id))
+        )
+    ).first()
+    return None if row is None else node_or_root(row.node_path)
+
+
+async def parse_record_scope_guard(request: Request) -> None:
+    """App-wide dependency (ADR-006 D-P6-4): a route addressing a parse record (/api/history/{record_id}) or a
+    petition-assistance request (/api/.../{rewrite_request_id}) answers 404 unless that record's node is within the
+    token's scope.nodes. Runs after api_token_guard."""
+    params = request.path_params or {}
+    rewrite_id = params.get("rewrite_request_id")
+    record_id = params.get("record_id") if request.url.path.startswith("/api/history/") else None
+    if not rewrite_id and not record_id:
+        return
+    principal = await platform_principal(request)
+    try:
+        engine = await get_engine()
+        async with engine.connect() as conn:
+            if rewrite_id:
+                node = await _rewrite_request_node(conn, str(rewrite_id))
+            else:
+                node = await _parse_record_node(conn, str(record_id))
+    except Exception:
+        node = None  # malformed id or database error: the route handles it; scope cannot be proven, so deny below
+        if rewrite_id:
+            return  # the route validates the uuid and answers 400/404 itself
+    note_record_node(node)  # the audit event's scope (ADR-006 D-P6-5)
+    if node is None or not is_within_scope(node, principal):
+        if rewrite_id:
+            raise _rewrite_error(404, "REWRITE_REQUEST_NOT_FOUND", "Rewrite request not found.", "rewrite_request_id")
+        raise HTTPException(status_code=404, detail="Record not found.")
 
 
 async def save_parse_record(
@@ -508,6 +550,7 @@ async def save_parse_record(
     content: bytes,
     parsed_output: object,
     detected_format: str,
+    node_path: str = TENANT_ROOT,
 ) -> str:
     record_id = str(uuid.uuid4())
     safe_name = Path(file_name or "document").name or "document"
@@ -533,6 +576,7 @@ async def save_parse_record(
                     document_format=detected_format,
                     completeness_score=_extract_completeness_score(parsed_output),
                     kis_index_status="pending",
+                    node_path=node_path or TENANT_ROOT,
                 )
                 .returning(parse_records.c.id)
             )
@@ -811,22 +855,6 @@ async def _dashboard_worker_loop() -> None:
     logger.info("Senior dashboard worker stopped: %s", worker_id)
 
 
-class LoginRequest(BaseModel):
-    username: str
-    password: str
-
-
-class SupportRequest(BaseModel):
-    request_type: str
-    user_identifier: str
-    message: Optional[str] = None
-
-
-class SupportRequestStatusUpdate(BaseModel):
-    status: str
-    resolution_note: Optional[str] = None
-
-
 class RewriteRequestCreate(BaseModel):
     parse_record_id: str
     case_id: Optional[str] = None
@@ -919,157 +947,6 @@ class PilotEvaluationCreate(BaseModel):
     quality_notes: list[str] = []
 
 
-def _support_ticket_public(ticket: dict[str, Any]) -> dict[str, Any]:
-    def serialize(value: Any) -> Any:
-        if isinstance(value, datetime):
-            return value.isoformat()
-        return value
-
-    return {
-        "id": ticket["id"],
-        "request_type": ticket["request_type"],
-        "user_identifier": ticket["user_identifier"],
-        "message": ticket.get("message") or "",
-        "status": ticket["status"],
-        "created_at": serialize(ticket["created_at"]),
-        "updated_at": serialize(ticket.get("updated_at")),
-        "resolved_at": serialize(ticket.get("resolved_at")),
-        "resolved_by": ticket.get("resolved_by"),
-        "persistence": ticket.get("persistence", "database"),
-    }
-
-
-def _is_database_config_missing(exc: Exception) -> bool:
-    return isinstance(exc, RuntimeError) and "DATABASE_URL or CLOUD_SQL_CONNECTION_NAME" in str(exc)
-
-
-def _append_support_request_memory(ticket: dict[str, Any]) -> dict[str, Any]:
-    fallback_ticket = dict(ticket)
-    fallback_ticket["persistence"] = "memory_fallback"
-    _support_request_store.append(fallback_ticket)
-    if len(_support_request_store) > 500:
-        del _support_request_store[:-500]
-    return fallback_ticket
-
-
-async def _save_auth_support_request(ticket: dict[str, Any]) -> dict[str, Any]:
-    try:
-        engine = await get_engine()
-    except RuntimeError as exc:
-        if _is_database_config_missing(exc):
-            logger.warning("Auth support request stored in memory fallback because database is not configured.")
-            return _append_support_request_memory(ticket)
-        raise
-
-    async with engine.begin() as conn:
-        await conn.execute(auth_support_requests.insert().values(**ticket))
-    persisted = dict(ticket)
-    persisted["persistence"] = "database"
-    return persisted
-
-
-async def _list_auth_support_requests(limit: int = 100) -> list[dict[str, Any]]:
-    try:
-        engine = await get_engine()
-    except RuntimeError as exc:
-        if _is_database_config_missing(exc):
-            return list(reversed(_support_request_store[-limit:]))
-        raise
-
-    stmt = (
-        sa.select(auth_support_requests)
-        .order_by(auth_support_requests.c.created_at.desc())
-        .limit(limit)
-    )
-    async with engine.connect() as conn:
-        result = await conn.execute(stmt)
-        return [dict(row._mapping) for row in result]
-
-
-async def _update_auth_support_request_status(ticket_id: str, status: str, resolved_by: str) -> dict[str, Any] | None:
-    allowed_statuses = {"open", "in_review", "resolved", "dismissed"}
-    normalized_status = status.strip().lower().replace("-", "_")
-    if normalized_status not in allowed_statuses:
-        raise HTTPException(status_code=400, detail="Unsupported support request status.")
-
-    now_clause = sa.func.now()
-    resolved_at_value = now_clause if normalized_status in {"resolved", "dismissed"} else None
-    try:
-        engine = await get_engine()
-    except RuntimeError as exc:
-        if not _is_database_config_missing(exc):
-            raise
-        for ticket in _support_request_store:
-            if ticket["id"] == ticket_id:
-                ticket["status"] = normalized_status
-                ticket["updated_at"] = time.time()
-                if normalized_status in {"resolved", "dismissed"}:
-                    ticket["resolved_at"] = ticket["updated_at"]
-                    ticket["resolved_by"] = resolved_by
-                else:
-                    ticket["resolved_at"] = None
-                    ticket["resolved_by"] = None
-                return ticket
-        return None
-
-    async with engine.begin() as conn:
-        stmt = (
-            auth_support_requests.update()
-            .where(auth_support_requests.c.id == ticket_id)
-            .values(
-                status=normalized_status,
-                updated_at=now_clause,
-                resolved_at=resolved_at_value,
-                resolved_by=resolved_by if normalized_status in {"resolved", "dismissed"} else None,
-            )
-            .returning(auth_support_requests)
-        )
-        result = await conn.execute(stmt)
-        row = result.first()
-        return dict(row._mapping) if row else None
-
-
-async def _seed_admin_user() -> None:
-    """Create or update the System_Admin user from env vars."""
-    from auth import hash_password
-    from models import User, UserRole
-
-    admin_user = os.getenv("APP_ADMIN_USERNAME", "admin")
-    admin_pass = os.getenv("APP_ADMIN_PASSWORD", "admin")
-    pw_hash = hash_password(admin_pass)
-
-    engine = await get_engine()
-    async with engine.begin() as conn:
-        result = await conn.execute(sa.text("SELECT count(*) FROM users"))
-        count = result.scalar()
-        if count and count > 0:
-            # Update existing admin to match env vars
-            await conn.execute(
-                sa.text(
-                    "UPDATE users SET employee_id = :eid, password_hash = :pw "
-                    "WHERE id = (SELECT id FROM users WHERE role = 'System_Admin' LIMIT 1)"
-                ),
-                {"eid": admin_user, "pw": pw_hash},
-            )
-            logger.info("Updated admin user credentials: %s", admin_user)
-            return
-        import uuid as _uuid_mod
-        await conn.execute(
-            sa.text(
-                "INSERT INTO users (id, employee_id, full_name, role, password_hash, is_active, is_deleted, created_at) "
-                "VALUES (:id, :eid, :name, :role, :pw, true, false, now())"
-            ),
-            {
-                "id": str(_uuid_mod.uuid4()),
-                "eid": admin_user,
-                "name": "System Administrator",
-                "role": "System_Admin",
-                "pw": pw_hash,
-            },
-        )
-    logger.info("Seeded initial admin user: %s", admin_user)
-
-
 async def _seed_reference_data() -> None:
     """Seed police stations, offence types, and document templates."""
     from database import get_session_factory
@@ -1104,11 +981,6 @@ async def lifespan(app_instance: FastAPI):
         await initialize_all_tables()
     except Exception as exc:
         logger.warning("IQW table initialisation failed: %s", exc)
-    # Seed initial admin user if no users exist
-    try:
-        await _seed_admin_user()
-    except Exception as exc:
-        logger.warning("Admin user seeding skipped: %s", exc)
     # Seed reference data (police stations, offence types, templates)
     try:
         await _seed_reference_data()
@@ -1122,7 +994,13 @@ async def lifespan(app_instance: FastAPI):
         _dashboard_worker_stop = asyncio.Event()
         _dashboard_worker_wakeup = asyncio.Event()
         _dashboard_worker_task = asyncio.create_task(_dashboard_worker_loop())
+    # ADR-006 D-P6-5: publish committed outbox rows (audit.event.v1) to Pub/Sub when EVENT_TRANSPORT=pubsub.
+    try:
+        await start_event_relay()
+    except Exception as exc:
+        logger.error("Event outbox relay not started: %s", type(exc).__name__)
     yield
+    await stop_event_relay()
     if _kis_worker_task is not None:
         if _kis_worker_stop is not None:
             _kis_worker_stop.set()
@@ -1150,26 +1028,28 @@ async def lifespan(app_instance: FastAPI):
         _dashboard_worker_stop = None
         _dashboard_worker_wakeup = None
     await dispose_engine()
+    shutdown_telemetry()
 
 
-app = FastAPI(title="ADS Complaint Analyser", version="1.1.0", lifespan=lifespan)
+# Every /api route requires the platform access token (ADR-006 D-P6-3); IQW has no sign-in of its own.
+app = FastAPI(
+    title="ADS Complaint Analyser",
+    version="1.1.0",
+    lifespan=lifespan,
+    dependencies=[Depends(api_token_guard), Depends(parse_record_scope_guard)],
+)
+install_platform_token(app)
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 if _STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+    # The platform edge serves the UI under /iqw/ (ADR-006 D-P6-2/D-P6-3) and forwards the full path.
+    app.mount("/iqw/static", StaticFiles(directory=str(_STATIC_DIR)), name="iqw-static")
 
 from api_v1 import v1_router  # noqa: E402
 app.include_router(v1_router)
 
 from audit import AuditMiddleware  # noqa: E402
 app.add_middleware(AuditMiddleware)
-
-app.add_middleware(
-    SessionMiddleware,
-    secret_key=str(_AUTH_CONFIG["session_secret"]),
-    same_site="strict",
-    https_only=bool(_AUTH_CONFIG["session_https_only"]),
-    max_age=60 * 60 * 12,
-)
 
 _CORS_ORIGINS = [
     origin.strip()
@@ -1185,6 +1065,9 @@ if _CORS_ORIGINS:
         allow_credentials=True,
     )
 
+# ADR-006 D-P6-4 (CF-TRACE): inbound/outbound W3C trace context, OTLP export when configured, X-Correlation-Id.
+setup_telemetry(app)
+
 # Simple in-process rate limiter for write endpoints (per-IP, sliding window).
 _RATE_LIMIT_MAX = int(os.getenv("RATE_LIMIT_RPM", "30"))
 _rate_limit_log: dict[str, list[float]] = defaultdict(list)
@@ -1197,6 +1080,7 @@ _dashboard_worker_wakeup: asyncio.Event | None = None
 
 
 @app.get("/manifest.json")
+@app.get("/iqw/manifest.json")
 def serve_manifest() -> JSONResponse:
     """Serve PWA manifest."""
     manifest_path = Path(__file__).resolve().parent / "manifest.json"
@@ -1208,6 +1092,7 @@ def serve_manifest() -> JSONResponse:
 
 
 @app.get("/sw.js")
+@app.get("/iqw/sw.js")
 def serve_sw() -> HTMLResponse:
     """Serve service worker from root scope."""
     sw_path = Path(__file__).resolve().parent / "sw.js"
@@ -1222,6 +1107,7 @@ def serve_sw() -> HTMLResponse:
 
 
 @app.get("/", response_class=HTMLResponse)
+@app.get("/iqw/", response_class=HTMLResponse)
 def index() -> HTMLResponse:
     return HTMLResponse(
         content=_INDEX_HTML,
@@ -1229,218 +1115,34 @@ def index() -> HTMLResponse:
     )
 
 
-@app.get("/sso")
-async def platform_sso(request: Request, token: str = Query(..., min_length=16, max_length=4096)) -> Response:
-    """Platform launch-token exchange: verifies the policing-platform SSO token
-    (HMAC-SHA256, audience "iqw") and establishes the local session."""
-    secret = os.environ.get("PLATFORM_SSO_SECRET", "")
-    if not secret:
-        raise HTTPException(status_code=503, detail="Platform SSO is not enabled.")
-    payload = _verify_platform_sso_token(token, secret)
-    if payload is None:
-        raise HTTPException(status_code=401, detail="Launch token is invalid or expired.")
-    request.session.clear()
-    request.session[_AUTH_SESSION_USER_KEY] = str(_AUTH_CONFIG["username"])
-    logger.info(
-        "platform SSO login: subject=%s tenant=%s", payload.get("u"), payload.get("t")
-    )
-    return RedirectResponse(url="/", status_code=302)
+@app.get("/iqw", include_in_schema=False)
+def index_redirect() -> RedirectResponse:
+    return RedirectResponse(url="/iqw/", status_code=301)
 
 
-def _verify_platform_sso_token(token: str, secret: str) -> dict | None:
-    dot = token.rfind(".")
-    if dot <= 0:
-        return None
-    payload_b64, signature = token[:dot], token[dot + 1 :]
-    expected = (
-        base64.urlsafe_b64encode(
-            hmac.new(secret.encode("utf-8"), payload_b64.encode("utf-8"), hashlib.sha256).digest()
-        )
-        .rstrip(b"=")
-        .decode("ascii")
-    )
-    if not hmac.compare_digest(signature, expected):
-        return None
+@app.get("/ready")
+async def ready() -> JSONResponse:
+    """Readiness: the database answers and the OCR (Document AI) configuration is present."""
     try:
-        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
-        payload = _json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("a") != "iqw":
-        return None
-    expiry = payload.get("e")
-    if not isinstance(expiry, (int, float)) or expiry <= time.time() * 1000:
-        return None
-    return payload
+        get_doc_ai_config()
+        ocr_ready = True
+    except RuntimeError:
+        ocr_ready = False
+    database_health = await get_database_health()
+    is_ready = ocr_ready and database_health["status"] == "ok"
+    return JSONResponse(
+        status_code=200 if is_ready else 503,
+        content={"status": "ready" if is_ready else "not_ready"},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/health")
 @app.get("/api/health")
 async def health() -> JSONResponse:
-    status_code = 200
-
-    try:
-        config = get_doc_ai_config()
-        document_ai_status = "ok"
-    except RuntimeError:
-        config = {
-            "DOC_AI_LOCATION": None,
-            "DOC_AI_FIELD_MASK": None,
-        }
-        document_ai_status = "error"
-        status_code = 503
-
-    database_health = await get_database_health()
-    if database_health["status"] != "ok":
-        status_code = 503
-
-    translation_config = get_translation_config()
-    return JSONResponse(
-        status_code=status_code,
-        content={
-            "status": "ok" if status_code == 200 else "error",
-            "parser_mode": "police_complaint",
-            "auth_required": True,
-            "document_ai_status": document_ai_status,
-            "location": config["DOC_AI_LOCATION"],
-            "field_mask": config["DOC_AI_FIELD_MASK"],
-            "database_status": database_health["status"],
-            "database_table_ready": database_health["table_ready"],
-            "translation_enabled": translation_config["enabled"],
-            "translation_provider": translation_config["provider"],
-            "translation_fallback_provider": translation_config["fallback_provider"],
-            "translation_target_language": translation_config["target_language"],
-            "openai_translation_enabled": translation_config["openai_enabled"],
-            "openai_translation_model": translation_config["openai_model"],
-            "openai_api_key_configured": translation_config["openai_api_key_configured"],
-            "gemini_translation_enabled": translation_config["gemini_enabled"],
-            "gemini_api_key_configured": translation_config["gemini_api_key_configured"],
-            "translation_refinement_enabled": translation_config["refinement_enabled"],
-            "translation_refinement_provider": translation_config["refinement_provider"],
-            "translation_refinement_model": translation_config["refinement_model"],
-            "translation_qe_enabled": translation_config["quality_estimation_enabled"],
-        },
-    )
-
-
-@app.get("/api/auth/session")
-async def get_session_status(request: Request) -> JSONResponse:
-    username = request.session.get(_AUTH_SESSION_USER_KEY)
-    is_authenticated = isinstance(username, str) and username == _AUTH_CONFIG["username"]
-    return JSONResponse(
-        content={
-            "authenticated": is_authenticated,
-            "user": username if is_authenticated else None,
-        }
-    )
-
-
-@app.post("/api/auth/login")
-async def login(payload: LoginRequest, request: Request) -> JSONResponse:
-    _check_rate_limit(_get_client_ip(request))
-
-    username = payload.username.strip()
-    password = payload.password
-    expected_username = str(_AUTH_CONFIG["username"])
-    expected_password = str(_AUTH_CONFIG["password"])
-
-    username_ok = secrets.compare_digest(username, expected_username)
-    password_ok = secrets.compare_digest(password, expected_password)
-    if not username_ok or not password_ok:
-        request.session.clear()
-        raise HTTPException(status_code=401, detail="Invalid username or password.")
-
-    request.session.clear()
-    request.session[_AUTH_SESSION_USER_KEY] = expected_username
-    return JSONResponse(
-        content={
-            "authenticated": True,
-            "user": expected_username,
-        }
-    )
-
-
-@app.post("/api/auth/logout")
-async def logout(request: Request) -> JSONResponse:
-    request.session.clear()
-    return JSONResponse(content={"authenticated": False})
-
-
-@app.post("/api/auth/support-request")
-async def create_auth_support_request(payload: SupportRequest, request: Request) -> JSONResponse:
-    _check_rate_limit(_get_client_ip(request))
-    request_type = payload.request_type.strip().lower().replace("-", "_")
-    if request_type not in {"password_reset", "access_request"}:
-        raise HTTPException(status_code=400, detail="Unsupported support request type.")
-
-    user_identifier = payload.user_identifier.strip()
-    if not user_identifier or len(user_identifier) > 120:
-        raise HTTPException(status_code=400, detail="Employee ID or official email is required.")
-
-    message = (payload.message or "").strip()
-    if len(message) > 500:
-        message = message[:500]
-
-    ticket = {
-        "id": f"SUP-{uuid.uuid4().hex[:10].upper()}",
-        "request_type": request_type,
-        "user_identifier": user_identifier,
-        "message": message,
-        "status": "open",
-        "created_at": datetime.now(timezone.utc),
-        "updated_at": None,
-        "resolved_at": None,
-        "resolved_by": None,
-        "client_fingerprint": hashlib.sha256(_get_client_ip(request).encode("utf-8")).hexdigest()[:16],
-    }
-    try:
-        stored_ticket = await _save_auth_support_request(ticket)
-    except Exception as exc:
-        logger.warning("Auth support request persistence failed: %s", exc)
-        raise HTTPException(status_code=503, detail="Could not persist support request.") from exc
-    logger.info(
-        "auth support request created id=%s type=%s persistence=%s",
-        stored_ticket["id"],
-        stored_ticket["request_type"],
-        stored_ticket.get("persistence", "database"),
-    )
-    return JSONResponse(
-        status_code=201,
-        content={
-            "ticket_id": stored_ticket["id"],
-            "status": stored_ticket["status"],
-            "request_type": stored_ticket["request_type"],
-            "persistence": stored_ticket.get("persistence", "database"),
-        },
-    )
-
-
-@app.get("/api/auth/support-requests")
-async def list_auth_support_requests(_current_user: str = Depends(_require_authenticated_session)) -> JSONResponse:
-    try:
-        tickets = await _list_auth_support_requests(100)
-    except Exception as exc:
-        logger.warning("Auth support request listing failed: %s", exc)
-        raise HTTPException(status_code=503, detail="Could not load support requests.") from exc
-    return JSONResponse(
-        content={
-            "items": [_support_ticket_public(ticket) for ticket in tickets]
-        }
-    )
-
-
-@app.patch("/api/auth/support-requests/{ticket_id}")
-async def update_auth_support_request(
-    ticket_id: str,
-    payload: SupportRequestStatusUpdate,
-    current_user: str = Depends(_require_authenticated_session),
-) -> JSONResponse:
-    ticket = await _update_auth_support_request_status(ticket_id, payload.status, current_user)
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Support request not found.")
-    return JSONResponse(content=_support_ticket_public(ticket))
+    """Liveness only (ADR-006 D-P6-4, CF-HEALTH): the process answers. No configuration, flags or dependency state;
+    readiness (database, OCR configuration) is GET /ready."""
+    return JSONResponse(status_code=200, content={"status": "ok"}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/parse")
@@ -1448,7 +1150,7 @@ async def update_auth_support_request(
 async def parse_uploaded_file(
     request: Request,
     file: UploadFile = File(...),
-    _current_user: str = Depends(_require_authenticated_session),
+    _current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     filename = Path(file.filename or "").name
@@ -1504,6 +1206,7 @@ async def parse_uploaded_file(
                 content=content,
                 parsed_output=parsed_output,
                 detected_format=document_format,
+                node_path=home_node(_request_principal(request)),
             )
         except Exception as exc:
             logger.exception("Failed to persist parse record to database")
@@ -1552,7 +1255,7 @@ async def parse_uploaded_file_stream(
     case_id: Optional[str] = Query(None),
     case_document_id: Optional[str] = Query(None),
     document_type: Optional[str] = Query(None),
-    _current_user: str = Depends(_require_authenticated_session),
+    _current_user: str = Depends(_require_platform_user),
 ) -> StreamingResponse:
     """SSE streaming variant of /api/parse — sends pipeline progress events."""
     _check_rate_limit(_get_client_ip(request))
@@ -1576,6 +1279,23 @@ async def parse_uploaded_file_stream(
             status_code=413,
             detail=f"Uploaded file exceeds the {max_mb} MB size limit.",
         )
+
+    # ADR-006 D-P6-4: a parse tied to a case needs that case within the caller's scope.
+    if case_document_id and not case_id:
+        from models import CaseDocument as _CaseDocument
+
+        factory = await get_session_factory()
+        async with factory() as session:
+            linked_doc = await session.get(_CaseDocument, case_document_id)
+            case_id = linked_doc.case_id if linked_doc is not None else None
+            if linked_doc is None:
+                raise HTTPException(status_code=404, detail="Case document not found.")
+    if case_id:
+        from cases import ensure_case_access
+
+        factory = await get_session_factory()
+        async with factory() as session:
+            await ensure_case_access(case_id, _request_principal(request), session)
 
     # Create CaseDocument BEFORE the pipeline so it appears in case doc list immediately
     created_case_document_id: Optional[str] = None
@@ -1680,6 +1400,7 @@ async def parse_uploaded_file_stream(
                 content=content,
                 parsed_output=parsed_output,
                 detected_format=document_format,
+                node_path=home_node(_request_principal(request)),
             )
         except Exception:
             logger.exception("Failed to persist parse record to database")
@@ -1691,10 +1412,11 @@ async def parse_uploaded_file_stream(
             try:
                 engine = await get_engine()
                 async with engine.begin() as conn:
+                    case_node = await _case_node_path(conn, case_id)
                     await conn.execute(
                         parse_records.update()
                         .where(parse_records.c.id == record_id)
-                        .values(case_id=case_id)
+                        .values(case_id=case_id, node_path=case_node or TENANT_ROOT)
                     )
             except Exception:
                 logger.warning("Failed to link parse record %s to case %s", record_id, case_id, exc_info=True)
@@ -1919,6 +1641,7 @@ async def _resolve_rewrite_parse_record(conn: Any, record_or_document_id: str) -
             file_storage_provider=doc.get("file_storage_provider"),
             file_sha256=doc.get("sha256_hash"),
             case_id=doc.get("case_id"),
+            node_path=(await _case_node_path(conn, doc.get("case_id"))) or TENANT_ROOT,
             parsed_output=enriched_output,
             document_format=document_format,
             completeness_score=_extract_completeness_score(enriched_output),
@@ -2180,7 +1903,7 @@ def _translate_petition_packet_via_openai(
 async def create_rewrite_request(
     payload: RewriteRequestCreate,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     parse_record_id = _validated_uuid(payload.parse_record_id, "parse_record_id")
@@ -2195,6 +1918,13 @@ async def create_rewrite_request(
                 "parse_record_id",
             )
         parse_record_id = str(record.get("id"))
+        if not is_within_scope(await _parse_record_node(conn, parse_record_id), _request_principal(request)):
+            raise _rewrite_error(
+                404,
+                "PARSE_RECORD_NOT_FOUND",
+                "Parse record or parsed case document not found.",
+                "parse_record_id",
+            )
 
         active = await _fetch_one_mapping(
             conn,
@@ -2358,7 +2088,7 @@ async def create_rewrite_request(
 @app.get("/api/rewrite-requests/{rewrite_request_id}")
 async def get_rewrite_request(
     rewrite_request_id: str,
-    _current_user: str = Depends(_require_authenticated_session),
+    _current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     rewrite_request_id = _validated_uuid(rewrite_request_id, "rewrite_request_id")
     engine = await get_engine()
@@ -2375,7 +2105,7 @@ async def update_rewrite_draft(
     draft_id: str,
     payload: RewriteDraftUpdate,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     rewrite_request_id = _validated_uuid(rewrite_request_id, "rewrite_request_id")
@@ -2484,7 +2214,7 @@ async def approve_rewrite_request(
     rewrite_request_id: str,
     payload: RewriteApprovalRequest,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     rewrite_request_id = _validated_uuid(rewrite_request_id, "rewrite_request_id")
@@ -2579,7 +2309,7 @@ async def approve_rewrite_request(
 async def export_rewrite_request(
     rewrite_request_id: str,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     rewrite_request_id = _validated_uuid(rewrite_request_id, "rewrite_request_id")
@@ -2632,7 +2362,7 @@ async def save_rewrite_return_values(
     rewrite_request_id: str,
     payload: RewriteReturnValuesRequest,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     rewrite_request_id = _validated_uuid(rewrite_request_id, "rewrite_request_id")
@@ -2702,7 +2432,7 @@ async def create_rewrite_translation(
     rewrite_request_id: str,
     payload: RewriteTranslationRequest,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     rewrite_request_id = _validated_uuid(rewrite_request_id, "rewrite_request_id")
@@ -2793,7 +2523,7 @@ async def save_rewrite_translation_semantic_validation(
     translation_id: str,
     payload: RewriteSemanticValidationRequest,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     rewrite_request_id = _validated_uuid(rewrite_request_id, "rewrite_request_id")
@@ -2854,7 +2584,7 @@ async def save_petitioner_verification(
     rewrite_request_id: str,
     payload: PetitionerVerificationRequest,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     rewrite_request_id = _validated_uuid(rewrite_request_id, "rewrite_request_id")
@@ -2947,7 +2677,7 @@ async def save_petitioner_verification(
 async def list_rewrite_checklist_questions(
     purpose: Optional[str] = None,
     include_inactive: bool = False,
-    _current_user: str = Depends(_require_authenticated_session),
+    _current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     engine = await get_engine()
     async with engine.connect() as conn:
@@ -2971,7 +2701,7 @@ async def list_rewrite_checklist_questions(
 async def create_rewrite_checklist_question(
     payload: ChecklistQuestionCreate,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     if not payload.category.strip() or not payload.question_text.strip():
@@ -3011,7 +2741,7 @@ async def update_rewrite_checklist_question(
     question_id: str,
     payload: ChecklistQuestionUpdate,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     question_id = _validated_uuid(question_id, "question_id")
@@ -3070,7 +2800,7 @@ async def update_rewrite_checklist_question(
 async def evaluate_rewrite_checklist(
     rewrite_request_id: str,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     rewrite_request_id = _validated_uuid(rewrite_request_id, "rewrite_request_id")
@@ -3149,7 +2879,7 @@ async def create_rewrite_pilot_evaluation(
     rewrite_request_id: str,
     payload: PilotEvaluationCreate,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     rewrite_request_id = _validated_uuid(rewrite_request_id, "rewrite_request_id")
@@ -3177,13 +2907,24 @@ async def create_rewrite_pilot_evaluation(
 
 @app.get("/api/rewrite-pilot/report")
 async def get_rewrite_pilot_report(
-    _current_user: str = Depends(_require_authenticated_session),
+    request: Request,
+    _current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     engine = await get_engine()
+    in_scope_requests = (
+        sa.select(petition_rewrite_requests.c.id)
+        .select_from(
+            petition_rewrite_requests.join(parse_records, petition_rewrite_requests.c.parse_record_id == parse_records.c.id)
+        )
+        .where(scope_clause(parse_records.c.node_path, _request_principal(request)))
+    )
     async with engine.connect() as conn:
         rows = await _fetch_all_mappings(
             conn,
-            sa.select(*petition_pilot_evaluations.c).order_by(petition_pilot_evaluations.c.created_at.desc()).limit(500),
+            sa.select(*petition_pilot_evaluations.c)
+            .where(petition_pilot_evaluations.c.rewrite_request_id.in_(in_scope_requests))
+            .order_by(petition_pilot_evaluations.c.created_at.desc())
+            .limit(500),
         )
     return JSONResponse(content=summarize_pilot_metrics(rows))
 
@@ -3193,7 +2934,7 @@ async def accept_rewrite_request(
     rewrite_request_id: str,
     payload: RewriteAcceptRequest,
     request: Request,
-    current_user: str = Depends(_require_authenticated_session),
+    current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     _check_rate_limit(_get_client_ip(request))
     rewrite_request_id = _validated_uuid(rewrite_request_id, "rewrite_request_id")
@@ -3325,7 +3066,8 @@ async def accept_rewrite_request(
 
 @app.get("/api/history")
 async def list_history(
-    _current_user: str = Depends(_require_authenticated_session),
+    request: Request,
+    _current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     """Return all parse records (metadata + gaps only, no blobs or full JSON)."""
     engine = await get_engine()
@@ -3344,8 +3086,11 @@ async def list_history(
                 parse_records.c.parsed_output["fir_draft"]["proposed_bns_sections"].label("bns_sections"),
                 parse_records.c.parsed_output["fir_draft"]["occurrence"]["date"].label("occurrence_date"),
                 parse_records.c.created_at,
+                parse_records.c.node_path,
                 *kis_record_projection(),
-            ).order_by(parse_records.c.created_at.desc())
+            )
+            .where(scope_clause(parse_records.c.node_path, _request_principal(request)))
+            .order_by(parse_records.c.created_at.desc())
         )
         records = [
             {
@@ -3361,6 +3106,7 @@ async def list_history(
                 "bns_sections": row.bns_sections,
                 "occurrence_date": row.occurrence_date,
                 "created_at": row.created_at.isoformat() if row.created_at else None,
+                "node_path": row.node_path,
                 **kis_record_payload(row),
             }
             for row in rows
@@ -3371,7 +3117,7 @@ async def list_history(
 @app.get("/api/history/{record_id}")
 async def get_history_record(
     record_id: str,
-    _current_user: str = Depends(_require_authenticated_session),
+    _current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     """Return a single record with full parsed_output (no blob)."""
     engine = await get_engine()
@@ -3414,7 +3160,7 @@ async def get_history_record(
 @app.get("/api/history/{record_id}/file")
 async def get_history_file(
     record_id: str,
-    _current_user: str = Depends(_require_authenticated_session),
+    _current_user: str = Depends(_require_platform_user),
 ) -> StreamingResponse:
     """Stream the stored file bytes for a record."""
     engine = await get_engine()
@@ -3448,7 +3194,7 @@ async def get_history_file(
 async def delete_history_record(
     request: Request,
     record_id: str,
-    _current_user: str = Depends(_require_authenticated_session),
+    _current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
     """Delete a single parse record."""
     _check_rate_limit(_get_client_ip(request))
@@ -3472,19 +3218,20 @@ async def delete_history_record(
 @app.delete("/api/history")
 async def clear_history(
     request: Request,
-    _current_user: str = Depends(_require_authenticated_session),
+    _current_user: str = Depends(_require_platform_user),
 ) -> JSONResponse:
-    """Delete all parse records."""
+    """Delete all parse records within the caller's scope."""
     _check_rate_limit(_get_client_ip(request))
+    in_scope = scope_clause(parse_records.c.node_path, _request_principal(request))
     engine = await get_engine()
     async with engine.begin() as conn:
-        existing = await conn.execute(sa.select(parse_records.c.file_storage_uri))
+        existing = await conn.execute(sa.select(parse_records.c.file_storage_uri).where(in_scope))
         storage_uris = []
         for row in existing:
             uri = getattr(row, "file_storage_uri", None)
             if isinstance(uri, str) and uri:
                 storage_uris.append(uri)
-        result = await conn.execute(parse_records.delete())
+        result = await conn.execute(parse_records.delete().where(in_scope))
     for uri in storage_uris:
         await delete_object(uri)
     return JSONResponse(content={"deleted_count": result.rowcount})

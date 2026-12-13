@@ -19,8 +19,11 @@ services:
       - "8080:8080"
     environment:
       APP_ENV: production
-      APP_ADMIN_USERNAME: operator
-      APP_ADMIN_PASSWORD: ${APP_ADMIN_PASSWORD:?set APP_ADMIN_PASSWORD}
+      # Sign-in is the platform's (ADR-006 OD-1): IQW verifies the platform access token against its JWKS.
+      PLATFORM_TOKEN_JWKS_URL: ${PLATFORM_TOKEN_JWKS_URL:?set PLATFORM_TOKEN_JWKS_URL (https)}
+      PLATFORM_TOKEN_ISSUER: platform-api
+      PLATFORM_TOKEN_AUDIENCE: iqw
+      # Legacy PII encryption key sources (privacy.py); set IQW_PII_ENCRYPTION_KEY to the same value before removing.
       APP_SESSION_SECRET: ${APP_SESSION_SECRET:?set APP_SESSION_SECRET}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY}
       DATABASE_URL: postgresql+asyncpg://iqw:${POSTGRES_PASSWORD:-iqw-local-password}@postgres:5432/iqw

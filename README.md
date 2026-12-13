@@ -26,11 +26,12 @@ Create `.env` using `.env.example` as the template.
 
 Required runtime groups:
 
-- Operator auth:
-  - `APP_ADMIN_USERNAME`
-  - `APP_ADMIN_PASSWORD`
-  - `APP_SESSION_SECRET`
-  - `JWT_SECRET_KEY`
+- Platform sign-in (ADR-006 OD-1): IQW has no login of its own. It accepts only the platform access token
+  (`pp_at_iqw` cookie or `Authorization: Bearer`, EdDSA `at+jwt`, audience `iqw`):
+  - `PLATFORM_TOKEN_JWKS_URL` (https; plain http only with `APP_ENV=test|development` on a single-label host)
+  - `PLATFORM_TOKEN_ISSUER` (default `platform-api`), `PLATFORM_TOKEN_AUDIENCE` (default `iqw`)
+  - `APP_SESSION_SECRET` / `JWT_SECRET_KEY` are no longer used for sign-in; keep them only while they are the PII
+    encryption key source (set `IQW_PII_ENCRYPTION_KEY` to the same value before removing them)
 - OCR / AI boundary:
   - RFQ/on-prem: `IQW_OCR_PROVIDER=self_hosted`, `IQW_SELF_HOSTED_OCR_URL`
   - RFQ/on-prem: `IQW_LLM_PROVIDER=self_hosted`, `IQW_SELF_HOSTED_LLM_URL`
@@ -51,15 +52,11 @@ Optional runtime groups:
 - `MAX_PARSE_UPLOAD_BYTES`
 - `CORS_ALLOWED_ORIGINS`
 - `RATE_LIMIT_RPM`
-- `APP_SESSION_HTTPS_ONLY=true` when running behind HTTPS
 
 Example:
 
 ```bash
-APP_ADMIN_USERNAME=operator
-APP_ADMIN_PASSWORD=change-me
-APP_SESSION_SECRET=replace-with-a-long-random-secret
-JWT_SECRET_KEY=replace-with-a-separate-long-random-jwt-secret
+PLATFORM_TOKEN_JWKS_URL=https://platform.example.invalid/.well-known/jwks.json
 
 IQW_OCR_PROVIDER=self_hosted
 IQW_SELF_HOSTED_OCR_URL=http://ocr-gateway.internal/ocr
@@ -132,7 +129,9 @@ uvicorn app:app --host 0.0.0.0 --port 8000
 
 Open `http://127.0.0.1:8000`.
 
-The login screen uses the server-side operator credentials from `APP_ADMIN_USERNAME` and `APP_ADMIN_PASSWORD`.
+The UI is served at `/iqw/` and calls `/api/iqw/...`; it is meant to run behind the platform edge, which forwards
+`/api/iqw/*` to this service's `/api/*`. Signed-out users are sent to the platform sign-in
+(`/login?return_to=...&audience=iqw`). Users are profiles keyed by the platform username, created on first request.
 
 ## 4. Run with Docker
 
@@ -157,10 +156,7 @@ Run:
 docker run --rm \
   -p 8080:8080 \
   -e PORT=8080 \
-  -e APP_ADMIN_USERNAME=operator \
-  -e APP_ADMIN_PASSWORD=change-me \
-  -e APP_SESSION_SECRET=replace-with-a-long-random-secret \
-  -e JWT_SECRET_KEY=replace-with-a-separate-long-random-jwt-secret \
+  -e PLATFORM_TOKEN_JWKS_URL=https://platform.example.invalid/.well-known/jwks.json \
   -e IQW_OCR_PROVIDER=self_hosted \
   -e IQW_SELF_HOSTED_OCR_URL=http://ocr-gateway.internal/ocr \
   -e IQW_LLM_PROVIDER=self_hosted \
@@ -215,12 +211,10 @@ curl http://127.0.0.1:8080/health
 
 ## 6. Runtime API endpoints
 
-- `GET /` - authenticated operator UI
-- `GET /health`
+- `GET /` and `GET /iqw/` - operator UI (signed in through the platform)
+- `GET /health`, `GET /ready`
 - `GET /api/health`
-- `GET /api/auth/session`
-- `POST /api/auth/login`
-- `POST /api/auth/logout`
+- every `/api/*` route requires the platform access token (`pp_at_iqw` cookie or `Authorization: Bearer`)
 - `POST /api/parse`
 - `POST /parse`
 - `GET /api/history`

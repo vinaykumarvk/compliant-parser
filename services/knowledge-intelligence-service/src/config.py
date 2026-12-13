@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Optional
 
+DATABASE_URL_ENV = "KIS_DATABASE_URL"
+
 
 def _env(name: str, default: Optional[str] = None) -> Optional[str]:
     value = os.getenv(name)
@@ -74,19 +76,16 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        db_password = _env("KIS_DB_PASSWORD") or _env("DB_PASSWORD")
+        # ADR-006 D-P6-5: KIS has its own database and reads it only from KIS_DATABASE_URL. There is no fallback to
+        # the host application's database settings; without KIS_DATABASE_URL the service refuses to start
+        # (require_database_url, called by the app lifespan).
         openai_api_key = _env("KIS_OPENAI_API_KEY") or _env("OPENAI_API_KEY")
         gemini_api_key = _env("KIS_GEMINI_API_KEY") or _env("GEMINI_API_KEY")
         return cls(
             service_name=_env("KIS_SERVICE_NAME", cls.service_name) or cls.service_name,
             service_version=_env("KIS_SERVICE_VERSION", cls.service_version) or cls.service_version,
             api_prefix=_env("KIS_API_PREFIX", cls.api_prefix) or cls.api_prefix,
-            database_url=_env("KIS_DATABASE_URL") or _env("DATABASE_URL"),
-            cloud_sql_connection_name=_env("KIS_CLOUD_SQL_CONNECTION_NAME") or _env("CLOUD_SQL_CONNECTION_NAME"),
-            db_user=_env("KIS_DB_USER") or _env("DB_USER", cls.db_user) or cls.db_user,
-            db_name=_env("KIS_DB_NAME") or _env("DB_NAME", cls.db_name) or cls.db_name,
-            db_password=db_password,
-            db_iam_auth=_bool_env("KIS_DB_IAM_AUTH", not bool(db_password)),
+            database_url=_env(DATABASE_URL_ENV),
             auto_migrate=_bool_env("KIS_AUTO_MIGRATE", True),
             require_database=_bool_env("KIS_REQUIRE_DATABASE", False),
             redis_url=_env("KIS_REDIS_URL"),
@@ -109,6 +108,17 @@ class Settings:
             llm_timeout_seconds=int(_env("KIS_LLM_TIMEOUT_SECONDS", "120") or "120"),
             allow_llm_stubs=_bool_env("KIS_ALLOW_LLM_STUBS", False),
         )
+
+
+class MissingDatabaseURL(RuntimeError):
+    """KIS_DATABASE_URL is not set: KIS does not start."""
+
+
+def require_database_url(settings: Settings) -> str:
+    """The KIS database URL; raises MissingDatabaseURL when KIS_DATABASE_URL was not provided."""
+    if not settings.database_url:
+        raise MissingDatabaseURL(f"{DATABASE_URL_ENV} is not set: KIS refuses to start without its own database.")
+    return settings.database_url
 
 
 @lru_cache(maxsize=1)

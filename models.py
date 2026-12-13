@@ -37,6 +37,8 @@ class Base(DeclarativeBase):
 
 from sqlalchemy import event  # noqa: E402
 
+from scope import station_node_path  # noqa: E402
+
 
 @event.listens_for(Base, "init", propagate=True)
 def _apply_column_defaults(target: Any, args: Any, kwargs: dict) -> None:
@@ -211,6 +213,8 @@ class ActionTypeEnum(str, Enum):
     KB_Update = "KB_Update"
     Promote = "Promote"
     Rollback = "Rollback"
+    # ADR-006 D-P6-5: reads of a complaint's personal details and denied reads are audited too.
+    Read = "Read"
 
 
 class TaskPriority(str, Enum):
@@ -300,6 +304,10 @@ class PoliceStation(AuditMixin, Base):
     zone: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
     city: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
     state: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
+    # ADR-006 D-P6-4: the station's platform hierarchy node (data/iqw-station-nodes.json; unmapped -> tenant root).
+    node_path: Mapped[str] = mapped_column(
+        sa.String, nullable=False, server_default=sa.text("'ap'"), index=True,
+    )
     is_active: Mapped[bool] = mapped_column(
         sa.Boolean, default=True, nullable=False,
     )
@@ -307,6 +315,13 @@ class PoliceStation(AuditMixin, Base):
     # relationships
     users: Mapped[List[User]] = relationship(back_populates="police_station")
     cases: Mapped[List[Case]] = relationship(back_populates="police_station")
+
+
+@event.listens_for(PoliceStation, "before_insert")
+def _station_node_from_mapping(_mapper: Any, _connection: Any, target: PoliceStation) -> None:
+    """A new station without an explicit node takes its node from the committed mapping (unmapped: tenant root)."""
+    if not target.node_path:
+        target.node_path = station_node_path(target.id)
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +356,10 @@ class User(AuditMixin, Base):
     employee_id: Mapped[str] = mapped_column(
         sa.String, unique=True, nullable=False,
     )
+    # Profile key (ADR-006 OD-1, D-P1-8): the platform username; IQW keeps no credentials.
+    platform_username: Mapped[Optional[str]] = mapped_column(
+        sa.String, unique=True, nullable=True,
+    )
     full_name: Mapped[str] = mapped_column(sa.String, nullable=False)
     rank: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
     designation: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
@@ -355,7 +374,6 @@ class User(AuditMixin, Base):
     )
     email: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
     phone: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
-    password_hash: Mapped[Optional[str]] = mapped_column(sa.String, nullable=True)
     is_active: Mapped[bool] = mapped_column(
         sa.Boolean, default=True, nullable=False,
     )
@@ -988,6 +1006,33 @@ class AuditLog(Base):
 
     # relationships
     user: Mapped[Optional[User]] = relationship(back_populates="audit_logs")
+
+
+# ---------------------------------------------------------------------------
+# 16b. Event outbox (ADR-006 D-P6-5)
+# ---------------------------------------------------------------------------
+
+class OutboxBase(DeclarativeBase):
+    """Separate metadata: event_outbox is created by its migration (migrations.py), not by create_all."""
+
+
+class EventOutbox(OutboxBase):
+    """One platform event waiting for (or past) publication. Written in the same transaction as the change it
+    describes; the relay (event_outbox.py) publishes committed rows to Pub/Sub."""
+
+    __tablename__ = "event_outbox"
+
+    id: Mapped[str] = mapped_column(sa.String(36), primary_key=True)  # the envelope's event_id
+    topic: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    event_key: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    ordering_key: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    envelope: Mapped[dict] = mapped_column(sa.JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    published_at: Mapped[Optional[datetime]] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    last_error: Mapped[Optional[str]] = mapped_column(sa.Text, nullable=True)
+
+    __table_args__ = (sa.UniqueConstraint("topic", "event_key", name="uq_event_outbox_topic_key"),)
 
 
 # ---------------------------------------------------------------------------

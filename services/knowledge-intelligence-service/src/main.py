@@ -27,7 +27,7 @@ from src.api import (
     templates,
     wiki,
 )
-from src.config import Settings, get_settings
+from src.config import Settings, get_settings, require_database_url
 from src.db.migrations import run_migrations
 from src.core.errors import KISError, kis_error_handler
 from src.db.session import database_status, dispose_engine, get_engine, is_database_configured
@@ -40,8 +40,7 @@ from src.middleware.persistence import StorePersistenceMiddleware
 async def lifespan(_app: FastAPI):
     settings = _app.state.settings
     _app.state.persistence_enabled = False
-    if settings.require_database and not is_database_configured(settings):
-        raise RuntimeError("KIS database is required but no KIS database configuration was provided.")
+    require_database_url(settings)  # ADR-006 D-P6-5: no KIS_DATABASE_URL → refuse to start
     if is_database_configured(settings):
         engine = get_engine(settings)
         if engine is not None and settings.auto_migrate:

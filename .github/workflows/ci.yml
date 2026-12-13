@@ -1,0 +1,82 @@
+# IQW CI (ADR-006 P6-05, D-P6-5): unit tests, the KIS tests, the container image, and the platform conformance kit
+# (vendored in .platform-conformance by policing-apps scripts/vendor-conformance-kit.mjs) run against that image on
+# every push and pull request. The kit run is the same command the platform oracle uses.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PUBSUB_EMULATOR_IMAGE: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+  PUBSUB_EMULATOR_HOST: localhost:8085
+  PUBSUB_PROJECT_ID: platform-conformance
+  SERVICE_IMAGE: iqw:ci-${{ github.sha }}
+
+jobs:
+  test-and-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start the Pub/Sub emulator
+        run: |
+          docker run -d --name pubsub-emulator -p 0.0.0.0:8085:8085 "$PUBSUB_EMULATOR_IMAGE" \
+            gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project="$PUBSUB_PROJECT_ID"
+          for i in $(seq 1 90); do curl -fsS "http://$PUBSUB_EMULATOR_HOST/" >/dev/null 2>&1 && exit 0; sleep 1; done
+          docker logs pubsub-emulator; exit 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt pytest pytest-asyncio httpx
+
+      - name: pytest (IQW tests/, with the Pub/Sub emulator)
+        run: python -m pytest -q tests
+
+      - name: pytest (bundled KIS)
+        working-directory: services/knowledge-intelligence-service
+        run: |
+          pip install -e . pytest pytest-asyncio httpx
+          python -m pytest -q
+
+      - name: docker build (IQW image)
+        run: docker build -t "$SERVICE_IMAGE" .
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify the vendored conformance kit
+        run: cd .platform-conformance && sha256sum -c SHA256SUMS --quiet
+
+      - name: Install the conformance kit
+        run: cd .platform-conformance && npm ci --no-audit --no-fund
+
+      - name: Platform conformance kit (all checks) against the IQW image
+        env:
+          # Linux runners: the service container reaches the kit's JWKS/OTLP servers, the database and the emulator
+          # through host-gateway, so they listen on all interfaces.
+          KIT_BIND: 0.0.0.0
+          KIT_PG_BIND: 0.0.0.0
+        run: SERVICE_IMAGE="$SERVICE_IMAGE" KIT_BIND=0.0.0.0 node .platform-conformance/run.mjs --manifest platform-conformance.yaml
+
+      - name: Emulator logs on failure
+        if: failure()
+        run: docker logs pubsub-emulator 2>&1 | tail -50 || true

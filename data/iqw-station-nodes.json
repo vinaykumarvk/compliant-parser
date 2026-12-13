@@ -1,0 +1,10 @@
+{
+  "_about": "ADR-006 D-P6-4 / R-P6-2: IQW police station id -> AP platform hierarchy node (police_stations.node_path). A station missing here maps to the tenant root 'ap' (visible to state-level tokens only). The five stations IQW seeds (cases.seed_police_stations) are Hyderabad/Cyberabad sample stations with no AP district or station node, so they are pinned to the tenant root until the operator supplies their AP nodes.",
+  "stations": {
+    "ps-001": "ap",
+    "ps-002": "ap",
+    "ps-003": "ap",
+    "ps-004": "ap",
+    "ps-005": "ap"
+  }
+}

@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import parse_records
+from scope import TENANT_ROOT, is_within_scope, node_or_root, scope_clause, scope_nodes
 from models import (
     AIAnalysisResult,
     Case,
@@ -383,15 +384,6 @@ def ensure_dashboard_access(user: dict[str, Any], filters: DashboardFilters) -> 
     resolve_dashboard_filters(user, filters, [])
 
 
-def _jurisdiction_ids(user: dict[str, Any]) -> set[str]:
-    raw = user.get("jurisdiction_ids") or []
-    if isinstance(raw, str):
-        return {part.strip() for part in raw.split(",") if part.strip()}
-    if isinstance(raw, (list, tuple, set)):
-        return {str(part) for part in raw if part}
-    return set()
-
-
 def _user_station_id(user: dict[str, Any]) -> Optional[str]:
     value = user.get("police_station_id")
     return str(value) if value else None
@@ -403,18 +395,24 @@ def _station_zone(station: Optional[PoliceStation]) -> Optional[str]:
     return getattr(station, "zone", None) or getattr(station, "district", None) or getattr(station, "city", None)
 
 
+def _station_node(station: Optional[PoliceStation]) -> str:
+    """A station's hierarchy node; no station (an unassigned case) sits at the tenant root."""
+    return node_or_root(getattr(station, "node_path", None)) if station is not None else TENANT_ROOT
+
+
 def _station_allowed_for_user(user: dict[str, Any], station: Optional[PoliceStation]) -> bool:
-    role = _role(user)
-    if role in {"System_Admin", "Senior_Command", "AI_Admin"}:
-        return True
-    station_id = getattr(station, "id", None)
-    if role == "SHO":
-        return bool(station_id and station_id == _user_station_id(user))
-    if role == "Zone_Officer":
-        ids = _jurisdiction_ids(user)
-        zone = _station_zone(station)
-        return not ids or (bool(station_id and station_id in ids) or bool(zone and zone in ids))
-    return False
+    """A station is in dashboard scope when its node is within the token's scope.nodes (ADR-006 D-P6-4). A token
+    without nodes sees no station: the former Zone_Officer empty-jurisdiction fail-open is gone."""
+    if station is None:
+        return False
+    return is_within_scope(_station_node(station), user)
+
+
+def _case_in_scope(case: Case, user: dict[str, Any], station_by_id: Optional[dict[str, PoliceStation]]) -> bool:
+    station = (station_by_id or {}).get(case.police_station_id or "") if case.police_station_id else None
+    if case.police_station_id and station is None:
+        return False  # a case at a station we cannot place is never shown
+    return is_within_scope(_station_node(station), user)
 
 
 def resolve_dashboard_filters(
@@ -432,23 +430,12 @@ def resolve_dashboard_filters(
         if filters.police_station_id:
             raise DashboardAuthorizationError(f"{role} cannot request station-wide dashboard metrics.")
         return replace(filters, io_id=uid)
-    if role == "SHO":
-        station_id = _user_station_id(user)
-        if not station_id:
-            raise DashboardAuthorizationError("No dashboard scope assigned.")
-        if filters.police_station_id and filters.police_station_id != station_id:
-            raise DashboardAuthorizationError("SHO can only view own station dashboard metrics.")
-        return replace(filters, police_station_id=station_id)
-    if role == "Zone_Officer":
-        ids = _jurisdiction_ids(user)
-        if filters.zone and ids and filters.zone not in ids:
-            raise DashboardAuthorizationError("Zone officer cannot view the requested zone.")
-        if filters.police_station_id and stations:
-            station = next((item for item in stations if item.id == filters.police_station_id), None)
-            if not _station_allowed_for_user(user, station):
-                raise DashboardAuthorizationError("Requested station is outside dashboard scope.")
-        if not filters.zone and ids:
-            return replace(filters, zone=sorted(ids)[0])
+    if not scope_nodes(user):
+        raise DashboardAuthorizationError("No dashboard scope assigned.")
+    if filters.police_station_id and stations:
+        station = next((item for item in stations if item.id == filters.police_station_id), None)
+        if not _station_allowed_for_user(user, station):
+            raise DashboardAuthorizationError("Requested station is outside dashboard scope.")
     return filters
 
 
@@ -457,9 +444,10 @@ async def _all(db: AsyncSession, model: type) -> list[Any]:
     return list(result.scalars().all())
 
 
-async def _parse_record_rows(db: AsyncSession) -> list[dict[str, Any]]:
+async def _parse_record_rows(db: AsyncSession, user: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parse records within the caller's scope (ADR-006 D-P6-4)."""
     try:
-        result = await db.execute(select(parse_records))
+        result = await db.execute(select(parse_records).where(scope_clause(parse_records.c.node_path, user)))
     except Exception:
         return []
     rows: list[dict[str, Any]] = []
@@ -485,14 +473,10 @@ def _case_visible(
 ) -> bool:
     role = _role(user)
     uid = _user_id(user)
+    if not _case_in_scope(case, user, station_by_id):
+        return False
     if role in SELF_VIEW_ROLES and uid not in {case.io_id, case.created_by}:
         return False
-    if role == "SHO" and _user_station_id(user) and case.police_station_id != _user_station_id(user):
-        return False
-    if role == "Zone_Officer" and station_by_id:
-        station = station_by_id.get(case.police_station_id or "")
-        if not _station_allowed_for_user(user, station):
-            return False
     if filters.police_station_id and case.police_station_id != filters.police_station_id:
         return False
     if filters.zone and station_by_id:
@@ -589,16 +573,22 @@ def _filters_from_public(payload: dict[str, Any]) -> DashboardFilters:
     )
 
 
-def _user_payload_from_model(user: Optional[User], fallback_user_id: Optional[str] = None) -> dict[str, Any]:
+def _user_payload_from_model(
+    user: Optional[User],
+    fallback_user_id: Optional[str] = None,
+    scope_nodes_at_request: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """The requester of a background job, limited to the token scope captured when the job was requested (no nodes
+    captured: the job sees nothing)."""
+    scope = {"nodes": [n for n in (scope_nodes_at_request or []) if isinstance(n, str) and n]}
     if user is None:
-        return {"sub": fallback_user_id, "role": "System_Admin"}
+        return {"sub": fallback_user_id, "role": "", "scope": scope}
     return {
         "sub": user.id,
         "id": user.id,
         "role": _enum_value(user.role),
         "police_station_id": user.police_station_id,
-        "jurisdiction_scope": user.jurisdiction_scope,
-        "jurisdiction_ids": user.jurisdiction_ids or [],
+        "scope": scope,
     }
 
 
@@ -696,7 +686,7 @@ async def dashboard_dataset(db: AsyncSession, user: dict[str, Any], filters: Das
     analyses = [row for row in await _all(db, AIAnalysisResult) if row.case_id in case_ids and _within(row.created_at, filters)]
     events = [row for row in await _all(db, UsageEvent) if _within(row.timestamp or row.created_at, filters)]
     activities = [row for row in await _all(db, CaseActivity) if row.case_id in visible_case_ids_all_dates and _within(row.created_at, filters)]
-    parse_rows = [row for row in await _parse_record_rows(db) if _within(row.get("created_at"), filters)]
+    parse_rows = [row for row in await _parse_record_rows(db, user) if _within(row.get("created_at"), filters)]
     linked_parse_rows = [row for row in parse_rows if row.get("case_id") in case_ids]
     unlinked_parse_rows = [row for row in parse_rows if row.get("case_id") not in case_ids]
     return {
@@ -1671,6 +1661,7 @@ async def create_export_job(
         "generated_by": _user_id(user),
         "role": _role(user),
         "scope": _scope_payload(stations, effective_filters, user),
+        "token_scope_nodes": scope_nodes(user),
         "personnel_safeguard": "For operational awareness only; not for standalone disciplinary use.",
         "schedule": schedule,
     }
@@ -1756,7 +1747,11 @@ async def process_dashboard_export_job(db: AsyncSession, job: DashboardExportJob
     job.updated_by = "dashboard_worker"
     await db.flush()
     user_model = await db.get(User, job.requester_id) if job.requester_id else None
-    user = _user_payload_from_model(user_model, job.requester_id)
+    try:
+        captured_nodes = json.loads(job.watermark or "{}").get("token_scope_nodes") or []
+    except (TypeError, ValueError, AttributeError):
+        captured_nodes = []
+    user = _user_payload_from_model(user_model, job.requester_id, captured_nodes)
     try:
         filters = _filters_from_public(job.filters or {})
         payload, rows = await _export_payload(db, user, filters, job.report_type)
@@ -1830,7 +1825,7 @@ async def refresh_dashboard_snapshot(db: AsyncSession, user: dict[str, Any], fil
         scope_id=_scope_payload(stations, filters, user).get("id"),
         filters_hash=_hash_filters(filters),
         filters=filters.public(),
-        payload={},
+        payload={"token_scope_nodes": scope_nodes(user)},  # the worker computes with this scope, never wider
         metric_definition_version=max([item.get("version", 1) for item in await metric_definition_payloads(db, include_inactive=True)] or [1]),
         source_watermark_at=None,
         status="Queued",
@@ -1861,7 +1856,8 @@ async def process_dashboard_snapshot_job(db: AsyncSession, snapshot: DashboardMe
     snapshot.updated_by = "dashboard_worker"
     await db.flush()
     user_model = await db.get(User, snapshot.created_by) if snapshot.created_by else None
-    user = _user_payload_from_model(user_model, snapshot.created_by)
+    queued_payload = snapshot.payload if isinstance(snapshot.payload, dict) else {}
+    user = _user_payload_from_model(user_model, snapshot.created_by, queued_payload.get("token_scope_nodes") or [])
     try:
         filters = _filters_from_public(snapshot.filters or {})
         payload = await overview_metrics(db, user, filters) if snapshot.metric_key == "overview" else await processing_time_metrics(db, user, filters)

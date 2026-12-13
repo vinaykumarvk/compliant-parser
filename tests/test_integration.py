@@ -5,8 +5,6 @@ from __future__ import annotations
 import sys
 import os
 
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-not-for-production")
-
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from tests.conftest import AsyncTestCase
@@ -14,13 +12,9 @@ from tests.conftest import AsyncTestCase
 # ---------------------------------------------------------------------------
 # Module-level imports -- every IQW subsystem
 # ---------------------------------------------------------------------------
-from auth import (
-    create_access_token,
-    decode_token,
-    hash_password,
-    verify_password,
-    PERMISSIONS,
-)
+from auth import PERMISSIONS
+from platform_token import PlatformTokenConfig, build_principal, verify_access_token
+from tests.platform_tokens import FakeJwkClient, mint
 from audit import (
     compute_sha256,
     log_audit_event,
@@ -99,11 +93,13 @@ class TestScenario1_FullCaseLifecycle(AsyncTestCase):
         await seed_templates(self.db)
 
     async def test_full_lifecycle(self):
-        # 1. Authenticate (JWT) -- sync, no db
-        pw_hash = hash_password("testpass123")
-        self.assertTrue(verify_password("testpass123", pw_hash))
-        token = create_access_token("user-io-1", "IO")
-        payload = decode_token(token)
+        # 1. Authenticate (platform access token) -- sync, no db
+        claims = verify_access_token(
+            mint(username="io.one", roles=["IO"]),
+            PlatformTokenConfig(jwks_url="http://kit:4100/jwks.json"),
+            signing_key_resolver=lambda kid: FakeJwkClient().get_signing_key(kid).key,
+        )
+        payload = build_principal(claims, "user-io-1")
         self.assertEqual(payload["sub"], "user-io-1")
         self.assertEqual(payload["role"], "IO")
         user_id = payload["sub"]
@@ -259,11 +255,15 @@ class TestScenario2_RBAC(AsyncTestCase):
     async def test_ai_admin_can_manage_kb(self):
         self.assertIn("AI_Admin", PERMISSIONS["manage_kb"])
 
-    async def test_jwt_carries_role(self):
+    async def test_platform_token_carries_role(self):
+        config = PlatformTokenConfig(jwks_url="http://kit:4100/jwks.json")
         for role in ["IO", "Clerk", "AI_Admin", "System_Admin"]:
-            token = create_access_token(f"user-{role}", role)
-            payload = decode_token(token)
-            self.assertEqual(payload["role"], role)
+            claims = verify_access_token(
+                mint(username=f"user.{role}", roles=[role]),
+                config,
+                signing_key_resolver=lambda kid: FakeJwkClient().get_signing_key(kid).key,
+            )
+            self.assertEqual(build_principal(claims, f"user-{role}")["role"], role)
 
 
 class TestScenario3_AuditTrail(AsyncTestCase):

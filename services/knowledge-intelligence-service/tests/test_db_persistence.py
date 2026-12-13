@@ -71,12 +71,13 @@ def test_deployed_postgresql_url_is_normalized_without_exposing_password() -> No
     assert "secret" not in str(status)
 
 
-def test_settings_accepts_deployed_database_url_env(monkeypatch) -> None:
-    monkeypatch.delenv("KIS_DATABASE_URL", raising=False)
+def test_settings_reads_the_deployed_url_from_kis_database_url_only(monkeypatch) -> None:
+    # ADR-006 D-P6-5: the host application's DATABASE_URL is never a fallback for KIS.
     monkeypatch.setenv(
-        "DATABASE_URL",
+        "KIS_DATABASE_URL",
         "postgresql://puda:secret@/police_kb?host=/cloudsql/policing-apps:asia-southeast1:policing-db-v2",
     )
+    monkeypatch.setenv("DATABASE_URL", "postgresql://iqw:other@/iqw")
 
     settings = Settings.from_env()
 

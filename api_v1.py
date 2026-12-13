@@ -12,6 +12,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
+import sqlalchemy as sa
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,7 +26,6 @@ from external_interfaces import (
     is_document_ai_supported_mime,
     run_configured_ocr,
 )
-from hrms import HRMSProfile, authenticate_hrms
 from governance import validate_kb_entry, validate_kb_promotion
 from ai_workflows import (
     analyze_judgment_document,
@@ -41,6 +41,7 @@ from ai_workflows import (
 from cases import (
     create_case,
     ensure_case_access,
+    ensure_station_in_scope,
     generate_case_identifiers,
     get_case,
     get_lifecycle_map,
@@ -72,21 +73,13 @@ from cases import (
     search_offence_types_data,
 )
 from auth import (
-    blacklist_token,
-    check_lockout,
-    clear_failed_attempts,
-    create_access_token,
-    create_refresh_token,
-    decode_token,
-    hash_password,
-    is_blacklisted,
-    record_failed_attempt,
     require_auth,
     require_permission,
     require_role,
-    verify_password,
 )
 from database import get_db, get_engine, parse_records
+from platform_token import platform_principal
+from scope import TENANT_ROOT, is_within_scope, scope_clause, scoped_case_ids_select
 from models import User
 
 
@@ -168,42 +161,6 @@ def check_rate_limit(request: Request, rpm: int = 100) -> None:
     log["ts"] = timestamps
 
 
-# --- Auth / User Pydantic Schemas ---
-
-class LoginRequest(BaseModel):
-    employee_id: str
-    password: str
-
-class LoginResponse(BaseModel):
-    access_token: str
-    refresh_token: str
-    user: dict
-
-class RefreshRequest(BaseModel):
-    refresh_token: str
-
-class TokenResponse(BaseModel):
-    access_token: str
-
-_VALID_ROLES = {"Senior_Command", "Zone_Officer", "SHO", "IO", "Clerk", "AI_Admin", "System_Admin", "Analyst", "Investigator", "Supervisor"}
-
-class UserCreateRequest(BaseModel):
-    employee_id: str
-    full_name: str
-    role: str
-    password: str
-
-    @classmethod
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-
-    def validate_role(self) -> None:
-        if self.role not in _VALID_ROLES:
-            raise ValueError(f"role must be one of {_VALID_ROLES}")
-        if len(self.password) < 8:
-            raise ValueError("password must be at least 8 characters")
-
-
 # --- Case Workbench Pydantic Schemas ---
 
 class CaseCreateRequest(BaseModel):
@@ -280,95 +237,6 @@ class KbEntryRequest(BaseModel):
 
 # --- DB-backed user helpers ---
 
-async def _get_user_by_employee_id(employee_id: str, db: AsyncSession) -> Optional[dict]:
-    """Look up a user by employee_id. Returns dict or None."""
-    result = await db.execute(
-        select(User).where(User.employee_id == employee_id, User.is_active == True)
-    )
-    user = result.scalars().first()
-    if user is None:
-        return None
-    return {
-        "id": user.id,
-        "employee_id": user.employee_id,
-        "full_name": user.full_name,
-        "rank": user.rank,
-        "designation": user.designation,
-        "police_station_id": user.police_station_id,
-        "role": user.role.value if hasattr(user.role, "value") else user.role,
-        "password_hash": user.password_hash,
-    }
-
-
-async def _create_user(
-    employee_id: str,
-    full_name: str,
-    role: str,
-    password_hash: Optional[str],
-    db: AsyncSession,
-    rank: Optional[str] = None,
-    designation: Optional[str] = None,
-    police_station_id: Optional[str] = None,
-) -> dict:
-    """Create a new user in the DB."""
-    user = User(
-        employee_id=employee_id,
-        full_name=full_name,
-        rank=rank,
-        designation=designation,
-        police_station_id=police_station_id,
-        role=role,
-        password_hash=password_hash,
-        is_active=True,
-    )
-    db.add(user)
-    await db.flush()
-    return {
-        "id": user.id,
-        "employee_id": user.employee_id,
-        "full_name": user.full_name,
-        "rank": user.rank,
-        "designation": user.designation,
-        "police_station_id": user.police_station_id,
-        "role": user.role.value if hasattr(user.role, "value") else user.role,
-    }
-
-
-async def _sync_hrms_user(profile: HRMSProfile, db: AsyncSession) -> dict:
-    """Create or update the local user row from an authenticated HRMS profile."""
-    result = await db.execute(
-        select(User).where(User.employee_id == profile.employee_id, User.is_active == True)
-    )
-    user = result.scalars().first()
-    if user is None:
-        return await _create_user(
-            employee_id=profile.employee_id,
-            full_name=profile.full_name,
-            role=profile.role,
-            password_hash=None,
-            db=db,
-            rank=profile.rank,
-            designation=profile.designation,
-            police_station_id=profile.police_station_id,
-        )
-    user.full_name = profile.full_name
-    user.rank = profile.rank
-    user.designation = profile.designation
-    user.police_station_id = profile.police_station_id
-    user.role = profile.role
-    await db.flush()
-    return {
-        "id": user.id,
-        "employee_id": user.employee_id,
-        "full_name": user.full_name,
-        "rank": user.rank,
-        "designation": user.designation,
-        "police_station_id": user.police_station_id,
-        "role": user.role.value if hasattr(user.role, "value") else user.role,
-        "password_hash": user.password_hash,
-    }
-
-
 async def _list_users(db: AsyncSession) -> list[dict]:
     """Return all active users."""
     result = await db.execute(select(User).where(User.is_active == True))
@@ -386,7 +254,8 @@ async def _list_users(db: AsyncSession) -> list[dict]:
 
 # --- V1 Router ---
 
-v1_router = APIRouter(prefix="/api/v1", tags=["v1"])
+# Every /api/v1 route requires the verified platform access token (ADR-006 D-P6-3, CF-TOKEN).
+v1_router = APIRouter(prefix="/api/v1", tags=["v1"], dependencies=[Depends(platform_principal)])
 
 # Sub-routers (will be populated by later phases)
 auth_router = APIRouter(prefix="/auth", tags=["auth"])
@@ -403,95 +272,38 @@ offence_types_router = APIRouter(prefix="/offence-types", tags=["offence-types"]
 
 
 # --- Auth Endpoints ---
-
-@auth_router.post("/login", response_model=LoginResponse)
-async def login(body: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)) -> LoginResponse:
-    """Authenticate with employee_id + password, return token pair."""
-    check_rate_limit(request, rpm=10)
-
-    # Lockout check (raises if locked)
-    check_lockout(body.employee_id)
-
-    hrms_profile = await authenticate_hrms(body.employee_id, body.password)
-    user = await _sync_hrms_user(hrms_profile, db) if hrms_profile else await _get_user_by_employee_id(body.employee_id, db)
-    local_password_ok = bool(user and user.get("password_hash") and verify_password(body.password, user["password_hash"]))
-    if user is None or (hrms_profile is None and not local_password_ok):
-        record_failed_attempt(body.employee_id)
-        raise_api_error(
-            ErrorCode.AUTHENTICATION_ERROR,
-            "Invalid Employee ID or password. Please try again.",
-        )
-
-    clear_failed_attempts(body.employee_id)
-
-    access_token = create_access_token(user["id"], user["role"])
-    refresh_token = create_refresh_token(user["id"], role=user["role"])
-
-    return LoginResponse(
-        access_token=access_token,
-        refresh_token=refresh_token,
-        user={
-            "id": user["id"],
-            "name": user["full_name"],
-            "role": user["role"],
-            "employee_id": user["employee_id"],
-            "rank": user.get("rank"),
-            "designation": user.get("designation"),
-            "police_station_id": user.get("police_station_id"),
-        },
-    )
-
-
-@auth_router.post("/refresh", response_model=TokenResponse)
-async def refresh(body: RefreshRequest, request: Request) -> TokenResponse:
-    """Exchange a valid refresh token for a new access token."""
-    check_rate_limit(request, rpm=10)
-
-    if is_blacklisted(body.refresh_token):
-        raise_api_error(ErrorCode.AUTHENTICATION_ERROR, "Token has been revoked.")
-
-    payload = decode_token(body.refresh_token)
-
-    if payload.get("type") != "refresh":
-        raise_api_error(ErrorCode.AUTHENTICATION_ERROR, "Token is not a refresh token.")
-
-    new_access = create_access_token(payload["sub"], payload.get("role", ""))
-    return TokenResponse(access_token=new_access)
-
-
-@auth_router.post("/logout")
-async def logout(request: Request, current_user: dict = Depends(require_auth)) -> dict:
-    """Blacklist the caller's current access token."""
-    auth_header = request.headers.get("Authorization", "")
-    token = auth_header.replace("Bearer ", "") if auth_header.startswith("Bearer ") else ""
-    if token:
-        blacklist_token(token)
-    return {"message": "Logged out successfully."}
-
+# Sign-in, refresh and sign-out belong to the platform (ADR-006 OD-1); IQW only reports the verified caller.
 
 @auth_router.get("/me")
 async def me(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_auth),
 ) -> dict:
-    """Return the authenticated user's current synced profile."""
+    """Return the verified caller: the local profile plus the roles and scope of the platform token."""
     user_row = await db.get(User, current_user.get("sub"))
-    if user_row is not None:
-        return {
-            "id": user_row.id,
-            "name": user_row.full_name,
-            "role": user_row.role.value if hasattr(user_row.role, "value") else user_row.role,
-            "employee_id": user_row.employee_id,
-            "rank": user_row.rank,
-            "designation": user_row.designation,
-            "police_station_id": user_row.police_station_id,
-        }
-    return {
+    profile = {
         "id": current_user.get("sub"),
         "name": current_user.get("name"),
-        "role": current_user.get("role"),
-        "employee_id": current_user.get("employee_id"),
+        "employee_id": None,
+        "rank": None,
+        "designation": None,
+        "police_station_id": None,
     }
+    if user_row is not None:
+        profile.update(
+            name=user_row.full_name,
+            employee_id=user_row.employee_id,
+            rank=user_row.rank,
+            designation=user_row.designation,
+            police_station_id=user_row.police_station_id,
+        )
+    profile.update(
+        role=current_user.get("role"),
+        roles=current_user.get("roles") or [],
+        username=current_user.get("preferred_username"),
+        scope=current_user.get("scope") or {},
+    )
+    return profile
 
 
 # --- Admin / User-Management Endpoints ---
@@ -535,30 +347,6 @@ async def list_users_endpoint(
     return await _list_users(db)
 
 
-@admin_router.post("/users")
-async def create_user_endpoint(
-    body: UserCreateRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_role("System_Admin")),
-) -> dict:
-    """Create a new user (System_Admin only)."""
-    if body.role not in _VALID_ROLES:
-        raise_api_error(ErrorCode.VALIDATION_ERROR, f"role must be one of {sorted(_VALID_ROLES)}", field="role")
-    if len(body.password) < 8:
-        raise_api_error(ErrorCode.VALIDATION_ERROR, "password must be at least 8 characters", field="password")
-    existing = await _get_user_by_employee_id(body.employee_id, db)
-    if existing is not None:
-        raise_api_error(
-            ErrorCode.CONFLICT,
-            f"User with employee_id '{body.employee_id}' already exists.",
-            field="employee_id",
-        )
-
-    password_hash = hash_password(body.password)
-    user = await _create_user(body.employee_id, body.full_name, body.role, password_hash, db)
-    return user
-
-
 @admin_router.get("/external-interfaces")
 async def external_interfaces_endpoint(
     current_user: dict = Depends(require_role("System_Admin")),
@@ -571,7 +359,6 @@ async def external_interfaces_endpoint(
     return {
         "interfaces": external_interface_registry(),
         "configured": {
-            "hrms": configured("HRMS_AUTH_URL"),
             "cctns": configured("CCTNS_SYNC_URL"),
             "dsc": (os.getenv("DSC_TOKEN_PRESENT", "").lower() in {"1", "true", "yes"}),
             "google_document_ai": configured("DOC_AI_PROJECT_ID", "DOC_AI_LOCATION", "DOC_AI_PROCESSOR_ID"),
@@ -646,7 +433,7 @@ async def kis_indexing_records_endpoint(
     from kis_indexing_status import kis_index_status_counts, list_kis_indexing_records
 
     return {
-        "items": await list_kis_indexing_records(limit=limit),
+        "items": await list_kis_indexing_records(limit=limit, scope=current_user),
         "counts": await kis_index_status_counts(),
     }
 
@@ -784,7 +571,7 @@ async def reindex_kis_parse_record_endpoint(
                 parse_records.c.file_name,
                 parse_records.c.document_format,
                 parse_records.c.parsed_output,
-            ).where(parse_records.c.id == record_id)
+            ).where(parse_records.c.id == record_id, scope_clause(parse_records.c.node_path, current_user))
         )
         record = result.first()
     if record is None:
@@ -910,7 +697,12 @@ async def ai_review_queue_endpoint(
     """Dedicated AI Admin uncertainty queue sorted by severity."""
     from models import AIAnalysisResult
 
-    result = await db.execute(select(AIAnalysisResult).where(AIAnalysisResult.has_uncertainty_flag == True))  # noqa: E712
+    in_scope = AIAnalysisResult.case_id.in_(scoped_case_ids_select(current_user))
+    if is_within_scope(TENANT_ROOT, current_user):
+        in_scope = in_scope | AIAnalysisResult.case_id.is_(None)
+    result = await db.execute(
+        select(AIAnalysisResult).where(AIAnalysisResult.has_uncertainty_flag == True, in_scope)  # noqa: E712
+    )
     severity_order = {"High": 0, "Medium": 1, "Low": 2}
     items = []
     for row in result.scalars().all():
@@ -1247,6 +1039,7 @@ async def create_case_endpoint(
 ) -> dict:
     """Create a new case."""
     data = body.model_dump(exclude_none=True)
+    await ensure_station_in_scope(data.get("police_station_id"), user, db)
     result = await create_case(data, user["sub"], db)
     return result
 
@@ -1275,7 +1068,7 @@ async def list_cases_endpoint(
         filters["date_from"] = date_from
     if date_to:
         filters["date_to"] = date_to
-    return await list_cases(user["sub"], user["role"], filters, db=db)
+    return await list_cases(user, filters, db=db)
 
 
 @cases_router.get("/lifecycle")
@@ -1302,6 +1095,7 @@ async def case_number_preview_endpoint(
     user: dict = Depends(require_auth),
 ) -> dict:
     """Return the next station-scoped case number and registration date."""
+    await ensure_station_in_scope(police_station_id, user, db)
     return await generate_case_identifiers(
         police_station_id=police_station_id,
         case_type=case_type,
@@ -1355,6 +1149,7 @@ async def update_case_endpoint(
     """Update a case."""
     await ensure_case_access(case_id, user, db)
     data = body.model_dump(exclude_none=True)
+    await ensure_station_in_scope(data.get("police_station_id"), user, db)
     result = await update_case(case_id, data, user["sub"], db)
     return result
 
@@ -3243,6 +3038,58 @@ class AIQueryRequest(BaseModel):
     case_id: Optional[str] = None
 
 
+_CASE_RECORD_URI_PREFIX = "complaint-parser://history/"
+
+
+def _scoped_fetch_k(top_k: int) -> int:
+    """Over-fetch from the cases KB so that dropping out-of-scope hits still leaves up to top_k results."""
+    return max(1, min(int(top_k or 5) * 4, 50))
+
+
+def _kb_item_record_id(item: Any) -> Optional[str]:
+    if not isinstance(item, dict):
+        return None
+    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    rid = item.get("complaint_parser_record_id") or meta.get("complaint_parser_record_id")
+    if rid:
+        return str(rid)
+    for key in ("source_uri", "citation", "uri"):
+        uri = item.get(key) or meta.get(key)
+        if isinstance(uri, str) and uri.startswith(_CASE_RECORD_URI_PREFIX):
+            return uri[len(_CASE_RECORD_URI_PREFIX):].split("/", 1)[0].split("?", 1)[0] or None
+    return None
+
+
+async def _scope_case_kb_results(results: Any, user: dict, top_k: int) -> Any:
+    """Keep only cases-KB hits whose parse record is within the token's scope (ADR-006 D-P6-4). A hit that cannot be
+    tied to a parse record is dropped (fail closed)."""
+    if isinstance(results, list):
+        container, key, items = None, None, results
+    elif isinstance(results, dict):
+        key = next((k for k in ("items", "results") if isinstance(results.get(k), list)), None)
+        if key is None:
+            return {**results, "items": []}
+        container, items = results, results[key]
+    else:
+        return []
+    ids = {rid for rid in (_kb_item_record_id(item) for item in items) if rid}
+    visible: set[str] = set()
+    if ids:
+        engine = await get_engine()
+        async with engine.connect() as conn:
+            rows = await conn.execute(
+                select(parse_records.c.id).where(
+                    sa.cast(parse_records.c.id, sa.Text).in_(sorted(ids)),
+                    scope_clause(parse_records.c.node_path, user),
+                )
+            )
+            visible = {str(row.id) for row in rows}
+    kept = [item for item in items if _kb_item_record_id(item) in visible][: max(1, int(top_k or 5))]
+    if container is None:
+        return kept
+    return {**container, key: kept}
+
+
 @knowledge_router.post("/policy/search")
 async def knowledge_policy_search(
     body: KnowledgeSearchRequest,
@@ -3277,7 +3124,8 @@ async def knowledge_cases_search(
         raise_api_error(ErrorCode.SERVICE_UNAVAILABLE, "Cases knowledge base is not configured.")
     try:
         client = get_kis_client(KB_CASES)
-        results = client.hybrid_search(body.query, top_k=body.top_k)
+        results = client.hybrid_search(body.query, top_k=_scoped_fetch_k(body.top_k))
+        results = await _scope_case_kb_results(results, current_user, body.top_k)
         return {"kb": "cases", "query": body.query, "results": results}
     except KISUnavailable as exc:
         raise_api_error(ErrorCode.SERVICE_UNAVAILABLE, f"Cases KB unavailable: {exc}")
@@ -3335,7 +3183,11 @@ async def knowledge_ai_query(
     # Step 1: Search the KB for relevant context
     try:
         client = get_kis_client(kb_name)
-        search_results = client.hybrid_search(body.query, top_k=body.top_k)
+        if kb_name == KB_CASES:
+            search_results = client.hybrid_search(body.query, top_k=_scoped_fetch_k(body.top_k))
+            search_results = await _scope_case_kb_results(search_results, current_user, body.top_k)
+        else:
+            search_results = client.hybrid_search(body.query, top_k=body.top_k)
     except KISUnavailable as exc:
         raise_api_error(ErrorCode.SERVICE_UNAVAILABLE, f"{kb_name.title()} KB unavailable: {exc}")
     except KISClientError as exc:
@@ -3372,7 +3224,8 @@ async def knowledge_ai_query(
     case_context = ""
     if body.case_id and kb_name == KB_CASES:
         try:
-            case = await get_case(body.case_id, current_user, db)
+            await ensure_case_access(body.case_id, current_user, db)
+            case = await get_case(body.case_id, db)
             if case:
                 case_context = (
                     f"\nCase context: Crime No {case.get('crime_no', 'N/A')}, "
@@ -3380,6 +3233,8 @@ async def knowledge_ai_query(
                     f"Status: {case.get('status', 'N/A')}, "
                     f"Facts: {(case.get('brief_facts') or 'N/A')[:500]}"
                 )
+        except HTTPException:
+            raise
         except Exception:
             pass  # Case context is optional
 
@@ -3520,7 +3375,7 @@ async def batch_reparse_endpoint(
                     parse_records.c.file_name,
                     parse_records.c.file_storage_uri,
                 )
-                .where(parse_records.c.file_storage_uri.isnot(None))
+                .where(parse_records.c.file_storage_uri.isnot(None), scope_clause(parse_records.c.node_path, current_user))
                 .order_by(parse_records.c.created_at.asc())
                 .limit(limit)
             )
@@ -3621,7 +3476,7 @@ async def batch_re_enrich_checklist_endpoint(
                     parse_records.c.id,
                     parse_records.c.parsed_output,
                 )
-                .where(parse_records.c.parsed_output.isnot(None))
+                .where(parse_records.c.parsed_output.isnot(None), scope_clause(parse_records.c.node_path, current_user))
                 .order_by(parse_records.c.created_at.asc())
                 .limit(limit)
             )
@@ -3688,7 +3543,7 @@ async def batch_enrich_bns_endpoint(
                     parse_records.c.id,
                     parse_records.c.parsed_output,
                 )
-                .where(parse_records.c.parsed_output.isnot(None))
+                .where(parse_records.c.parsed_output.isnot(None), scope_clause(parse_records.c.node_path, current_user))
                 .order_by(parse_records.c.created_at.asc())
                 .limit(limit)
             )

@@ -2,15 +2,16 @@ from __future__ import annotations
 
 """Audit logging and document integrity utilities for the IQW platform."""
 
+import contextvars
 import hashlib
 import json
 import logging
 import re
 import uuid as _uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-import jwt
 import sqlalchemy as sa
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,10 +19,78 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.requests import Request
 from starlette.responses import Response
 
+from event_outbox import (
+    audit_action,
+    audit_resource_type,
+    build_audit_envelope,
+    correlation_id_for,
+    enqueue_event,
+    kick_relay,
+    outcome_of_status,
+)
 from models import AuditLog
 
 logger = logging.getLogger(__name__)
 AUDIT_RETENTION_YEARS = 7
+
+
+# ---------------------------------------------------------------------------
+# Request audit context (ADR-006 D-P6-5)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class AuditRequestContext:
+    """What the audit.event.v1 envelope needs from the request being served. ``state`` is the request's
+    ``scope["state"]`` (platform_token stores the verified principal there); ``record_node`` is the hierarchy node of
+    the record the request addressed, noted by the scope checks."""
+
+    state: dict = field(default_factory=dict)
+    correlation_id: Optional[str] = None
+    traceparent: Optional[str] = None
+    record_node: Optional[str] = None
+    events: int = 0
+    _resolved: Optional[str] = None
+
+    def resolved_correlation_id(self) -> str:
+        """The request's X-Correlation-Id, else its W3C trace id (fixed for the whole request)."""
+        if self._resolved is None:
+            self._resolved = correlation_id_for(self.correlation_id, self.traceparent)
+        return self._resolved
+
+    @property
+    def principal(self) -> Optional[dict]:
+        p = self.state.get("platform_principal") if isinstance(self.state, dict) else None
+        return p if isinstance(p, dict) else None
+
+
+_audit_ctx: contextvars.ContextVar[Optional[AuditRequestContext]] = contextvars.ContextVar("iqw_audit_ctx", default=None)
+
+
+def current_audit_context() -> Optional[AuditRequestContext]:
+    return _audit_ctx.get()
+
+
+def note_record_node(node_path: Optional[str]) -> None:
+    """Scope checks call this with the node of the record a request addresses (the event's scope.nodes)."""
+    ctx = _audit_ctx.get()
+    if ctx is not None and isinstance(node_path, str) and node_path:
+        ctx.record_node = node_path
+
+
+def _event_fields(ctx: Optional[AuditRequestContext]) -> dict[str, Any]:
+    """actor / tenant / nodes / correlation for an event raised while serving ``ctx`` (None: the service acts)."""
+    if ctx is None:
+        return {"actor_sub": None, "tenant": None, "scope_nodes": None, "correlation_id": correlation_id_for(None)}
+    principal = ctx.principal or {}
+    scope = principal.get("scope") if isinstance(principal.get("scope"), dict) else {}
+    token_nodes = [n for n in (scope.get("nodes") or []) if isinstance(n, str) and n]
+    nodes = [ctx.record_node] if ctx.record_node else token_nodes
+    return {
+        "actor_sub": principal.get("platform_sub") or principal.get("preferred_username"),
+        "tenant": scope.get("tenant"),
+        "scope_nodes": nodes,
+        "correlation_id": ctx.resolved_correlation_id(),
+    }
 
 # ---------------------------------------------------------------------------
 # DEPRECATED: in-memory audit store — kept as an empty list for backward
@@ -120,13 +189,23 @@ async def log_audit_event(
     session_id: Optional[str] = None,
     *,
     db: AsyncSession,
+    event_action: Optional[str] = None,
+    outcome: Optional[str] = None,
+    reason_code: Optional[str] = None,
+    resource_type: Optional[str] = None,
+    resource_id: Optional[str] = None,
 ) -> dict:
     """Create an audit-log entry and persist it via the ORM.
+
+    In the same session (so the same transaction) it enqueues the entry's audit.event.v1 on the event outbox
+    (ADR-006 D-P6-5): actor, scope and correlation id come from the request being served, ``data`` holds only the
+    audit id, action, outcome, resource type/id and an optional reason code.
 
     Returns the full entry dict so callers (or tests) can inspect it.
     """
     previous_hash = await _latest_audit_hash(db)
     entry = AuditLog(
+        id=str(_uuid.uuid4()),
         user_id=user_id,
         action_type=action_type,
         entity_type=entity_type,
@@ -141,6 +220,21 @@ async def log_audit_event(
     db.add(entry)
     await db.flush()
     entry.entry_hash = compute_audit_entry_hash(entry, previous_hash)
+    status_code = details.get("status_code") if isinstance(details, dict) else None
+    ctx = _audit_ctx.get()
+    envelope = build_audit_envelope(
+        audit_id=entry.id,
+        action=event_action or str(_audit_action_value(action_type)),
+        outcome=outcome or (outcome_of_status(status_code) if isinstance(status_code, int) else "success"),
+        resource_type=resource_type or entity_type,
+        resource_id=resource_id if resource_id is not None else entity_id,
+        reason_code=reason_code,
+        occurred_at=entry.timestamp,
+        **_event_fields(ctx),
+    )
+    enqueue_event(db, envelope)
+    if ctx is not None:
+        ctx.events += 1
     await db.flush()
     logger.debug(
         "audit: %s %s %s/%s by user=%s",
@@ -210,19 +304,12 @@ def _extract_entity(path: str) -> tuple[str, Optional[str]]:
     return "unknown", None
 
 
-def _decode_user_id_from_jwt(auth_header: Optional[str]) -> Optional[str]:
-    """Best-effort JWT decode — returns ``None`` on any failure."""
-    if not auth_header or not auth_header.startswith("Bearer "):
-        return None
-    token = auth_header[7:]
-    try:
-        # Import project JWT settings so the middleware uses the same key.
-        from auth import JWT_ALGORITHM, JWT_SECRET_KEY
-
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
-        return payload.get("sub")
-    except Exception:
-        return None
+def _principal_user_id(request: Request) -> Optional[str]:
+    """The local profile id of the verified platform caller, set by platform_token on this request."""
+    principal = getattr(request.state, "platform_principal", None)
+    if isinstance(principal, dict):
+        return principal.get("sub")
+    return None
 
 
 def _redacted_session_id(request_id: str, supplied_session_id: Optional[str], session_cookie: Optional[str]) -> str:
@@ -243,31 +330,161 @@ def _redacted_session_id(request_id: str, supplied_session_id: Optional[str], se
 # Starlette middleware
 # ---------------------------------------------------------------------------
 
+# Routes whose GET returns a complaint's personal details (parsed complaint, petition, case file, document content):
+# every read is audited (ADR-006 D-P6-5).
+PERSONAL_DETAIL_READ_ROUTES = frozenset({
+    "/api/history/{record_id}",
+    "/api/rewrite-requests/{rewrite_request_id}",
+    "/api/v1/cases/{case_id}",
+    "/api/v1/cases/{case_id}/documents/{doc_id}",
+    "/api/v1/cases/{case_id}/documents/{doc_id}/versions",
+    "/api/v1/cases/{case_id}/documents/{left_doc_id}/diff/{right_doc_id}",
+    "/api/v1/documents/{document_id}/content",
+    "/api/v1/documents/{document_id}/ocr-review",
+})
+_EXPORT_SEGMENTS = frozenset({"export", "download", "pdf", "file"})
+_MUTATING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_METHOD_VERB = {"POST": "create", "PUT": "update", "PATCH": "update", "DELETE": "delete", "GET": "read"}
+
+
+@dataclass(frozen=True)
+class AuditDecision:
+    action_type: str          # audit_logs.action_type (ActionTypeEnum)
+    event_action: str         # audit.event.v1 data.action (lower.dot)
+    outcome: str              # success | denied | error
+    resource_type: str
+    resource_id: Optional[str]
+    reason_code: Optional[str] = None
+
+
+def _route_parts(template: str, params: dict) -> tuple[str, Optional[str], list[str]]:
+    """(resource type, resource id, trailing action segments) of a route template such as
+    /api/v1/admin/kb-entries/{entry_id}/promote → ("kb-entries", <entry_id>, ["promote"])."""
+    segs = [s for s in template.split("/") if s]
+    while segs and segs[0] in ("api", "v1"):
+        segs = segs[1:]
+    rtype: Optional[str] = None
+    rid: Optional[str] = None
+    tail: list[str] = []
+    for i, seg in enumerate(segs):
+        if seg.startswith("{"):
+            name, _, suffix = seg[1:].partition("}")
+            if i > 0 and not segs[i - 1].startswith("{"):
+                rtype = segs[i - 1].split(":", 1)[0]
+                rid = params.get(name)
+                if rid is not None:
+                    rid = str(rid)
+            tail = [suffix.lstrip(":")] if suffix.lstrip(":") else []
+        else:
+            tail.append(seg)
+    if rtype is None:
+        last = tail[-1] if tail else "api"
+        base, _, verb = last.partition(":")
+        rtype, tail = base, ([verb] if verb else [])
+    elif tail and tail[0] == rtype:
+        tail = tail[1:]
+    expanded: list[str] = []
+    for t in tail:
+        expanded.extend(p for p in t.split(":") if p)
+    return rtype, rid, expanded
+
+
+def audit_decision(method: str, path: str, status_code: int, route_path: Optional[str], path_params: Optional[dict] = None) -> Optional[AuditDecision]:
+    """Which requests are security-relevant (ADR-006 D-P6-5) and how they are recorded; None = not audited.
+
+    - writes (POST/PUT/PATCH/DELETE) on /api routes: cases, documents, status changes, exports, admin changes;
+    - exports (GET on an export/download/pdf/file route);
+    - every read of a complaint's personal details (PERSONAL_DETAIL_READ_ROUTES);
+    - denied requests: 403 anywhere under /api, 404 on a route addressing a scoped record (out of scope reads as 404).
+    """
+    method = method.upper()
+    if not (path == "/api" or path.startswith("/api/")) or path in ("/api/health", "/api/v1/health"):
+        return None
+    if route_path is None:
+        # No route matched (404/405). Only the historical /api/v1 write audit keeps these.
+        if method in _MUTATING and path.startswith("/api/v1/"):
+            action = infer_action_type(method, path)
+            if action:
+                entity_type, entity_id = _extract_entity(path)
+                return AuditDecision(action, f"{entity_type}.{_METHOD_VERB[method]}", outcome_of_status(status_code),
+                                     entity_type, entity_id)
+        return None
+
+    rtype, rid, tail = _route_parts(route_path, path_params or {})
+    is_export = any(t in _EXPORT_SEGMENTS for t in tail)
+    scoped_record = "{" in route_path
+    denied = status_code == 403 or (status_code == 404 and scoped_record)
+    personal_read = method == "GET" and route_path in PERSONAL_DETAIL_READ_ROUTES
+
+    if method in _MUTATING:
+        action_type = infer_action_type(method, path) or "Edit"
+    elif method == "GET" and (is_export or personal_read or denied):
+        action_type = "Export" if is_export else "Read"
+    else:
+        return None
+
+    if tail == ["status"] and method in ("PUT", "PATCH"):
+        verb = "status_change"
+    elif is_export:
+        verb = "export"
+    elif tail and method == "POST":
+        verb = "_".join(tail)
+    elif tail:
+        verb = "_".join(tail + [_METHOD_VERB.get(method, "request")])
+    else:
+        verb = _METHOD_VERB.get(method, "request")
+
+    if denied:
+        outcome = "denied"
+        reason = "FORBIDDEN" if status_code == 403 else "NOT_FOUND_OR_OUT_OF_SCOPE"
+    else:
+        outcome = outcome_of_status(status_code)
+        reason = {401: "UNAUTHENTICATED", 429: "RATE_LIMITED"}.get(status_code) if outcome == "denied" else None
+        if outcome == "error":
+            reason = f"HTTP_{status_code}"
+    rtype = audit_resource_type(rtype)
+    return AuditDecision(action_type, audit_action(f"{rtype}.{verb}", rtype), outcome, rtype, rid, reason)
+
+
 class AuditMiddleware(BaseHTTPMiddleware):
-    """Log mutating API requests to the audit trail after the response."""
+    """Audit security-relevant API requests (audit_decision) after the response: one hash-chained audit_logs row and,
+    in the same transaction, its audit.event.v1 on the event outbox. Also provides the request's audit context to
+    audit rows written inside the route (log_audit_event in the request's own transaction)."""
 
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
         request_id = str(_uuid.uuid4())
+        path = request.url.path
 
-        # Only audit /api/v1/ routes
-        if not request.url.path.startswith("/api/v1/"):
+        if not (path == "/api" or path.startswith("/api/")):
             return await call_next(request)
 
-        response = await call_next(request)
+        state = request.scope.setdefault("state", {})
+        ctx = AuditRequestContext(
+            state=state,
+            correlation_id=request.headers.get("X-Correlation-Id"),
+            traceparent=request.headers.get("traceparent"),
+        )
+        token = _audit_ctx.set(ctx)
+        try:
+            response = await call_next(request)
+        finally:
+            _audit_ctx.reset(token)
         response.headers["X-Request-Id"] = request_id
 
-        # Skip GET requests to avoid log bloat
-        if request.method.upper() == "GET":
+        route = request.scope.get("route")
+        decision = audit_decision(
+            request.method, path, response.status_code,
+            getattr(route, "path", None) if route is not None else None,
+            request.scope.get("path_params") or {},
+        )
+        if decision is None:
+            if ctx.events:
+                kick_relay()
             return response
 
-        action = infer_action_type(request.method, request.url.path)
-        if action is None:
-            return response
-
-        user_id = _decode_user_id_from_jwt(request.headers.get("Authorization"))
-        entity_type, entity_id = _extract_entity(request.url.path)
+        user_id = _principal_user_id(request)
         ip_address = request.client.host if request.client else None
         session_id = _redacted_session_id(
             request_id,
@@ -275,24 +492,34 @@ class AuditMiddleware(BaseHTTPMiddleware):
             request.cookies.get("session"),
         )
 
+        token = _audit_ctx.set(ctx)
         try:
             from database import get_session_factory
 
             factory = await get_session_factory()
             async with factory() as session:
+                entity_type, entity_id = _extract_entity(path)
                 await log_audit_event(
                     user_id=user_id,
-                    action_type=action,
+                    action_type=decision.action_type,
                     entity_type=entity_type,
                     entity_id=entity_id,
                     details={"status_code": response.status_code, "request_id": request_id},
                     ip_address=ip_address,
                     session_id=session_id,
                     db=session,
+                    event_action=decision.event_action,
+                    outcome=decision.outcome,
+                    reason_code=decision.reason_code,
+                    resource_type=decision.resource_type,
+                    resource_id=decision.resource_id,
                 )
                 await session.commit()
+            kick_relay()
         except Exception:
             logger.warning("Failed to persist audit log entry", exc_info=True)
+        finally:
+            _audit_ctx.reset(token)
 
         return response
 

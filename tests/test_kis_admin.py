@@ -153,11 +153,12 @@ def test_kis_admin_indexing_records_endpoint(monkeypatch) -> None:
     monkeypatch.setattr(kis_indexing_status, "list_kis_indexing_records", list_mock)
     monkeypatch.setattr(kis_indexing_status, "kis_index_status_counts", counts_mock)
 
-    result = asyncio.run(kis_indexing_records_endpoint(limit=10, current_user={"role": "System_Admin"}))
+    admin = {"role": "System_Admin", "scope": {"tenant": "ap", "nodes": ["ap"]}}
+    result = asyncio.run(kis_indexing_records_endpoint(limit=10, current_user=admin))
 
     assert result["items"][0]["kis_index_status"] == "indexed"
     assert result["counts"]["indexed"] == 1
-    list_mock.assert_awaited_once_with(limit=10)
+    list_mock.assert_awaited_once_with(limit=10, scope=admin)  # ADR-006 D-P6-4: records limited to the token scope
 
 
 def test_kis_admin_retry_failed_endpoint(monkeypatch) -> None:

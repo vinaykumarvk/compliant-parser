@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
+from tests.platform_tokens import mint, patch_platform_tokens
+
 
 def _minimal_pdf_bytes() -> bytes:
     return b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
@@ -27,6 +29,7 @@ def _make_fake_row(
     completeness_score: float = 0.75,
     created_at: datetime | None = None,
     gaps: dict | None = None,
+    node_path: str = "ap.d01.s011",
 ) -> MagicMock:
     """Build a mock row that behaves like a SQLAlchemy Row."""
     if record_id is None:
@@ -48,6 +51,7 @@ def _make_fake_row(
     row.created_at = created_at
     row.gaps = gaps
     row.police_station = None
+    row.node_path = node_path
     row.nature_of_offence = None
     row.language = None
     row.bns_sections = None
@@ -102,9 +106,6 @@ class _BaseAppTestCase(unittest.TestCase):
         self._saved_env = {
             key: os.environ.get(key)
             for key in (
-                "APP_ADMIN_USERNAME",
-                "APP_ADMIN_PASSWORD",
-                "APP_SESSION_SECRET",
                 "DOC_AI_PROJECT_ID",
                 "DOC_AI_LOCATION",
                 "DOC_AI_PROCESSOR_ID",
@@ -129,9 +130,6 @@ class _BaseAppTestCase(unittest.TestCase):
                 "IQW_KIS_BACKGROUND_INDEXING",
             )
         }
-        os.environ["APP_ADMIN_USERNAME"] = "operator"
-        os.environ["APP_ADMIN_PASSWORD"] = "correct horse battery staple"
-        os.environ["APP_SESSION_SECRET"] = "test-session-secret"
         os.environ["DOC_AI_PROJECT_ID"] = "test-project"
         os.environ["DOC_AI_LOCATION"] = "eu"
         os.environ["DOC_AI_PROCESSOR_ID"] = "test-processor"
@@ -146,7 +144,15 @@ class _BaseAppTestCase(unittest.TestCase):
         os.environ.pop("OPENAI_TRANSLATION_API_KEY", None)
         os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
 
+        # IQW accepts only platform access tokens (ADR-006 D-P6-3): trust the test key, no profile database.
+        self._token_stack = patch_platform_tokens()
+
+    def _login(self, password: str | None = None) -> None:
+        """Present a platform access token as the browser does (the pp_at_iqw cookie)."""
+        self.client.cookies.set("pp_at_iqw", mint(username="operator", roles=["System_Admin"]))
+
     def tearDown(self) -> None:
+        self._token_stack.close()
         for key, value in self._saved_env.items():
             if value is None:
                 os.environ.pop(key, None)
@@ -159,7 +165,7 @@ class AppEndpointTests(_BaseAppTestCase):
 
     def setUp(self) -> None:
         super().setUp()
-        from app import _rate_limit_log, _support_request_store, app
+        from app import _rate_limit_log, app
 
         self._init_db_patch = patch("app.initialize_database", new=AsyncMock(return_value=None))
         self._db_health_patch = patch(
@@ -174,7 +180,6 @@ class AppEndpointTests(_BaseAppTestCase):
         self._db_health_patch.start()
         self._get_engine_patch.start()
         _rate_limit_log.clear()
-        _support_request_store.clear()
         self.client = TestClient(app, raise_server_exceptions=False)
 
     def tearDown(self) -> None:
@@ -182,16 +187,6 @@ class AppEndpointTests(_BaseAppTestCase):
         self._db_health_patch.stop()
         self._init_db_patch.stop()
         super().tearDown()
-
-    def _login(self, password: str | None = None) -> None:
-        response = self.client.post(
-            "/api/auth/login",
-            json={
-                "username": "operator",
-                "password": password or "correct horse battery staple",
-            },
-        )
-        self.assertEqual(response.status_code, 200)
 
     def test_index_returns_html(self) -> None:
         response = self.client.get("/")
@@ -211,90 +206,60 @@ class AppEndpointTests(_BaseAppTestCase):
         self.assertIn("Checklist Analysis", response.text)
 
     def test_health_returns_ok(self) -> None:
+        """ADR-006 D-P6-4 (CF-HEALTH): /health is liveness only, with no configuration flags or dependency state."""
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertEqual(data["status"], "ok")
-        self.assertEqual(data["parser_mode"], "police_complaint")
-        self.assertTrue(data["auth_required"])
-        self.assertEqual(data["database_status"], "ok")
-        self.assertTrue(data["database_table_ready"])
+        self.assertEqual(response.json(), {"status": "ok"})
+
+    def test_health_is_liveness_even_when_the_database_is_down(self) -> None:
+        with patch("app.get_database_health", new=AsyncMock(return_value={"status": "error", "table_ready": False, "detail": "unreachable"})):
+            self.assertEqual(self.client.get("/health").status_code, 200)
+            ready = self.client.get("/ready")
+        self.assertEqual(ready.status_code, 503)
+        self.assertEqual(ready.json(), {"status": "not_ready"})
 
     def test_api_health_returns_ok(self) -> None:
+        self._login()
         response = self.client.get("/api/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
 
-    def test_login_rejects_invalid_credentials(self) -> None:
-        response = self.client.post(
+    def test_api_health_requires_platform_token(self) -> None:
+        response = self.client.get("/api/health")
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json(), {"error": {"code": "TOKEN_MISSING"}})
+
+    def test_index_is_served_under_iqw(self) -> None:
+        response = self.client.get("/iqw/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("<!doctype html>", response.text.lower())
+        redirect = self.client.get("/iqw", follow_redirects=False)
+        self.assertEqual(redirect.status_code, 301)
+        self.assertEqual(redirect.headers["location"], "/iqw/")
+
+    def test_ready_reports_database_and_ocr_config(self) -> None:
+        response = self.client.get("/ready")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ready"})
+
+    def test_local_sign_in_routes_are_gone(self) -> None:
+        """OD-1: IQW signs nobody in; the platform does. Even with a valid token these paths do not exist."""
+        self._login()
+        for path in (
             "/api/auth/login",
-            json={"username": "operator", "password": "wrong"},
-        )
-        self.assertEqual(response.status_code, 401)
-
-    def test_session_endpoint_reflects_login_state(self) -> None:
-        response = self.client.get("/api/auth/session")
-        self.assertEqual(response.status_code, 200)
-        self.assertFalse(response.json()["authenticated"])
-
-        self._login()
-
-        response = self.client.get("/api/auth/session")
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()["authenticated"])
-        self.assertEqual(response.json()["user"], "operator")
-
-    def test_auth_support_request_creates_ticket(self) -> None:
-        response = self.client.post(
+            "/api/auth/logout",
+            "/api/auth/session",
             "/api/auth/support-request",
-            json={
-                "request_type": "password_reset",
-                "user_identifier": "operator",
-                "message": "Forgot password from login page",
-            },
-        )
-        self.assertEqual(response.status_code, 201)
-        data = response.json()
-        self.assertTrue(data["ticket_id"].startswith("SUP-"))
-        self.assertEqual(data["request_type"], "password_reset")
-        self.assertIn(data["persistence"], {"database", "memory_fallback"})
-
-    def test_auth_support_requests_require_login_to_list(self) -> None:
-        self.client.post(
-            "/api/auth/support-request",
-            json={"request_type": "access_request", "user_identifier": "operator"},
-        )
-        response = self.client.get("/api/auth/support-requests")
-        self.assertEqual(response.status_code, 401)
-
-        self._login()
-        response = self.client.get("/api/auth/support-requests")
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(len(response.json()["items"]), 1)
-
-    def test_auth_support_request_status_update_requires_login_and_updates_ticket(self) -> None:
-        created = self.client.post(
-            "/api/auth/support-request",
-            json={"request_type": "access_request", "user_identifier": "operator"},
-        )
-        ticket_id = created.json()["ticket_id"]
-
-        response = self.client.patch(
-            f"/api/auth/support-requests/{ticket_id}",
-            json={"status": "resolved"},
-        )
-        self.assertEqual(response.status_code, 401)
-
-        self._login()
-        response = self.client.patch(
-            f"/api/auth/support-requests/{ticket_id}",
-            json={"status": "resolved"},
-        )
-        self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertEqual(data["id"], ticket_id)
-        self.assertEqual(data["status"], "resolved")
-        self.assertEqual(data["resolved_by"], "operator")
+            "/api/v1/auth/login",
+            "/api/v1/auth/refresh",
+            "/api/v1/auth/logout",
+            "/api/v1/admin/users",
+            "/sso",
+            "/sso-token",
+        ):
+            response = self.client.post(path, json={"username": "kit.probe", "password": "kit-probe-not-a-secret"})
+            self.assertIn(response.status_code, (404, 405), path)
+            self.assertNotIn("set-cookie", response.headers, path)
 
     def test_parse_requires_authentication(self) -> None:
         response = self.client.post(
@@ -534,19 +499,22 @@ class HistoryEndpointTests(_BaseAppTestCase):
         self._init_db_patch.start()
         self._db_health_patch.start()
         self._engine_patch.start()
+        # ADR-006 D-P6-4: the record addressed by id sits at the test token's node unless a test says otherwise.
+        self.record_node = "ap.d01.s011"
+        self._node_patches = [
+            patch("app._parse_record_node", new=AsyncMock(side_effect=lambda _conn, _id: self.record_node)),
+            patch("app._rewrite_request_node", new=AsyncMock(side_effect=lambda _conn, _id: self.record_node)),
+        ]
+        for node_patch in self._node_patches:
+            node_patch.start()
 
         _rate_limit_log.clear()
         self.client = TestClient(app, raise_server_exceptions=False)
-        login_response = self.client.post(
-            "/api/auth/login",
-            json={
-                "username": "operator",
-                "password": "correct horse battery staple",
-            },
-        )
-        self.assertEqual(login_response.status_code, 200)
+        self._login()
 
     def tearDown(self) -> None:
+        for node_patch in self._node_patches:
+            node_patch.stop()
         self._engine_patch.stop()
         self._db_health_patch.stop()
         self._init_db_patch.stop()
@@ -601,6 +569,26 @@ class HistoryEndpointTests(_BaseAppTestCase):
 
         response = self.client.get(f"/api/history/{uuid.uuid4()}")
         self.assertEqual(response.status_code, 404)
+
+    def test_history_record_outside_token_scope_is_not_found(self) -> None:
+        """ADR-006 D-P6-4: a parse record at another district is invisible (404) to a station token."""
+        row = _make_fake_row()
+        result_mock = MagicMock()
+        result_mock.first.return_value = row
+        self.conn.execute = AsyncMock(return_value=result_mock)
+        self.record_node = "ap.d02.s021"
+        for path in (f"/api/history/{row.id}", f"/api/history/{row.id}/file"):
+            self.assertEqual(self.client.get(path).status_code, 404, path)
+        self.assertEqual(self.client.delete(f"/api/history/{row.id}").status_code, 404)
+
+    def test_list_history_is_filtered_by_token_scope(self) -> None:
+        result_mock = MagicMock()
+        result_mock.__iter__ = MagicMock(return_value=iter([]))
+        self.conn.execute = AsyncMock(return_value=result_mock)
+        self.client.get("/api/history")
+        sql = str(self.conn.execute.await_args.args[0].compile(compile_kwargs={"literal_binds": True}))
+        self.assertIn("parse_records.node_path = 'ap.d01.s011'", sql)
+        self.assertIn("parse_records.node_path LIKE 'ap.d01.s011.%'", sql)
 
     def test_get_history_pdf(self) -> None:
         pdf_bytes = _minimal_pdf_bytes()
@@ -842,15 +830,21 @@ class RewriteRequestEndpointTests(_BaseAppTestCase):
         self._init_db_patch.start()
         self._db_health_patch.start()
         self._engine_patch.start()
+        # ADR-006 D-P6-4: the record addressed by id sits at the test token's node unless a test says otherwise.
+        self.record_node = "ap.d01.s011"
+        self._node_patches = [
+            patch("app._parse_record_node", new=AsyncMock(side_effect=lambda _conn, _id: self.record_node)),
+            patch("app._rewrite_request_node", new=AsyncMock(side_effect=lambda _conn, _id: self.record_node)),
+        ]
+        for node_patch in self._node_patches:
+            node_patch.start()
         _rate_limit_log.clear()
         self.client = TestClient(app, raise_server_exceptions=False)
-        login_response = self.client.post(
-            "/api/auth/login",
-            json={"username": "operator", "password": "correct horse battery staple"},
-        )
-        self.assertEqual(login_response.status_code, 200)
+        self._login()
 
     def tearDown(self) -> None:
+        for node_patch in self._node_patches:
+            node_patch.stop()
         self._engine_patch.stop()
         self._db_health_patch.stop()
         self._init_db_patch.stop()
@@ -879,6 +873,16 @@ class RewriteRequestEndpointTests(_BaseAppTestCase):
         fetched = response.json()
         self.assertEqual(fetched["request"]["id"], created["request"]["id"])
         self.assertGreaterEqual(len(fetched["audit_events"]), 2)
+
+    def test_rewrite_request_outside_token_scope_is_not_found(self) -> None:
+        """ADR-006 D-P6-4: a petition-assistance packet over a record at another district is invisible (404)."""
+        created = self._create_packet()
+        self.record_node = "ap.d02.s021"
+        response = self.client.get(f"/api/rewrite-requests/{created['request']['id']}")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["detail"]["error"]["code"], "REWRITE_REQUEST_NOT_FOUND")
+        again = self.client.post("/api/rewrite-requests", json={"parse_record_id": self.parse_record_id})
+        self.assertEqual(again.status_code, 404)
 
     def test_admin_can_create_and_update_checklist_question(self) -> None:
         response = self.client.post(
@@ -1275,13 +1279,6 @@ class StreamEndpointTests(_BaseAppTestCase):
         self._db_health_patch.stop()
         self._init_db_patch.stop()
         super().tearDown()
-
-    def _login(self) -> None:
-        response = self.client.post(
-            "/api/auth/login",
-            json={"username": "operator", "password": "correct horse battery staple"},
-        )
-        self.assertEqual(response.status_code, 200)
 
     def test_stream_requires_auth(self) -> None:
         response = self.client.post(

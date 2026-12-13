@@ -703,7 +703,10 @@ async def analyze_judgment_document(doc: CaseDocument, user_id: str, db: AsyncSe
 
 
 async def usage_analytics(filters: dict, user: dict, db: AsyncSession) -> dict:
-    case_stmt = select(Case)
+    from scope import case_scope_clause
+
+    # ADR-006 D-P6-4: only cases within the token's scope.nodes are counted.
+    case_stmt = select(Case).where(case_scope_clause(user))
     if user.get("role") == "IO":
         case_stmt = case_stmt.where(Case.io_id == user.get("sub"))
     if filters.get("police_station_id"):

@@ -122,6 +122,7 @@ class TestEnums(AsyncTestCase):
             "Upload", "Edit", "Delete", "AI_Analysis", "Document_Generation",
             "Sign", "Export", "Login", "Logout", "Config_Change",
             "KB_Update", "Promote", "Rollback",
+            "Read",  # ADR-006 D-P6-5: audited reads of a complaint's personal details
         }
         self.assertEqual(set(a.value for a in ActionTypeEnum), expected)
 
