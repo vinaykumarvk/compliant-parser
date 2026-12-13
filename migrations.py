@@ -707,6 +707,24 @@ async def _migration_userrole_constraint(conn: AsyncConnection) -> None:
     values = ", ".join("'" + member.value + "'" for member in UserRole)
     await conn.execute(sa.text(f"ALTER TABLE users ADD CONSTRAINT userrole CHECK (role IN ({values}))"))
 
+ENUM_COLUMN_WIDTHS = (("users", "role"), ("cases", "status"))
+
+
+async def _migration_enum_column_widths(conn: AsyncConnection) -> None:
+    """ADR-006 P6 follow-up: enum-backed VARCHAR columns are as wide as the model says. Production's columns date from
+    the first schema, sized for the values of that time: users.role VARCHAR(12) could not hold Senior_Command (14), so the
+    platform profile upsert of a senior officer failed (HTTP 500), and cases.status VARCHAR(19) could not hold the
+    longest CaseStatus value (20). Each column is widened to the length the SQLAlchemy model declares."""
+    if conn.dialect.name != "postgresql":
+        return  # SQLite databases are created from the models
+    from models import Base
+
+    for table, column in ENUM_COLUMN_WIDTHS:
+        if not await _table_exists(conn, table):
+            continue
+        width = Base.metadata.tables[table].c[column].type.length
+        await conn.execute(sa.text(f"ALTER TABLE {table} ALTER COLUMN {column} TYPE VARCHAR({int(width)})"))
+
 MIGRATIONS: list[tuple[str, Migration]] = [
     ("20260504_001_parse_record_object_storage", _migration_parse_record_object_storage),
     ("20260504_002_case_document_object_storage", _migration_case_document_object_storage),
@@ -732,6 +750,7 @@ MIGRATIONS: list[tuple[str, Migration]] = [
     ("20261213_003_event_outbox", _migration_event_outbox),
     ("20261213_004_audit_action_read", _migration_audit_action_read),
     ("20261213_005_userrole_constraint", _migration_userrole_constraint),
+    ("20261213_006_enum_column_widths", _migration_enum_column_widths),
 ]
 
 
