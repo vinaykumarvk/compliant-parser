@@ -30,6 +30,8 @@ from platform_token import api_token_guard, platform_principal
 from scope import TENANT_ROOT, home_node, is_within_scope, node_or_root, scope_clause
 from platform_token import install as install_platform_token
 from telemetry import setup_telemetry, shutdown_telemetry
+from audit import note_record_node
+from event_outbox import start_relay as start_event_relay, stop_relay as stop_event_relay
 
 from complaint_parsing import (
     _build_openai_ssl_context,
@@ -536,6 +538,7 @@ async def parse_record_scope_guard(request: Request) -> None:
         node = None  # malformed id or database error: the route handles it; scope cannot be proven, so deny below
         if rewrite_id:
             return  # the route validates the uuid and answers 400/404 itself
+    note_record_node(node)  # the audit event's scope (ADR-006 D-P6-5)
     if node is None or not is_within_scope(node, principal):
         if rewrite_id:
             raise _rewrite_error(404, "REWRITE_REQUEST_NOT_FOUND", "Rewrite request not found.", "rewrite_request_id")
@@ -991,7 +994,13 @@ async def lifespan(app_instance: FastAPI):
         _dashboard_worker_stop = asyncio.Event()
         _dashboard_worker_wakeup = asyncio.Event()
         _dashboard_worker_task = asyncio.create_task(_dashboard_worker_loop())
+    # ADR-006 D-P6-5: publish committed outbox rows (audit.event.v1) to Pub/Sub when EVENT_TRANSPORT=pubsub.
+    try:
+        await start_event_relay()
+    except Exception as exc:
+        logger.error("Event outbox relay not started: %s", type(exc).__name__)
     yield
+    await stop_event_relay()
     if _kis_worker_task is not None:
         if _kis_worker_stop is not None:
             _kis_worker_stop.set()

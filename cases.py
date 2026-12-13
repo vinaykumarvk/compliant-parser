@@ -21,7 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from audit import compute_sha256, log_audit_event
+from audit import compute_sha256, log_audit_event, note_record_node
 from cctns import CCTNSSyncResult, sync_case_metadata
 from external_interfaces import (
     ExternalServiceError,
@@ -420,7 +420,9 @@ async def ensure_case_access(case_id: str, user: dict, db: AsyncSession) -> Case
     case = await db.get(Case, case_id)
     if case is None:
         _api_error("NOT_FOUND", f"Case '{case_id}' not found.")
-    if not can_access_case(case, user, await case_node_path(case, db)):
+    node_path = await case_node_path(case, db)
+    note_record_node(node_path)  # the audit event's scope (ADR-006 D-P6-5)
+    if not can_access_case(case, user, node_path):
         _api_error("AUTHORIZATION_ERROR", f"User is not authorized to access case '{case_id}'.")
     return case
 
@@ -431,6 +433,7 @@ async def ensure_station_in_scope(police_station_id: Optional[str], user: dict, 
         return
     station = await db.get(PoliceStation, police_station_id)
     node = node_or_root(getattr(station, "node_path", None)) if station is not None else station_node_path(police_station_id)
+    note_record_node(node)
     if not is_within_scope(node, user):
         _api_error("AUTHORIZATION_ERROR", f"Police station '{police_station_id}' is outside your scope.", "police_station_id")
 

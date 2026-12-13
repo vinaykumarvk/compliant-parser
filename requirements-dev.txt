@@ -1,0 +1,3 @@
+# Test-only dependencies (ADR-006 P6-05): envelope tests validate against the vendored platform schemas.
+jsonschema==4.23.0
+rfc3339-validator==0.1.4

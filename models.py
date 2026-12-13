@@ -213,6 +213,8 @@ class ActionTypeEnum(str, Enum):
     KB_Update = "KB_Update"
     Promote = "Promote"
     Rollback = "Rollback"
+    # ADR-006 D-P6-5: reads of a complaint's personal details and denied reads are audited too.
+    Read = "Read"
 
 
 class TaskPriority(str, Enum):
@@ -1004,6 +1006,33 @@ class AuditLog(Base):
 
     # relationships
     user: Mapped[Optional[User]] = relationship(back_populates="audit_logs")
+
+
+# ---------------------------------------------------------------------------
+# 16b. Event outbox (ADR-006 D-P6-5)
+# ---------------------------------------------------------------------------
+
+class OutboxBase(DeclarativeBase):
+    """Separate metadata: event_outbox is created by its migration (migrations.py), not by create_all."""
+
+
+class EventOutbox(OutboxBase):
+    """One platform event waiting for (or past) publication. Written in the same transaction as the change it
+    describes; the relay (event_outbox.py) publishes committed rows to Pub/Sub."""
+
+    __tablename__ = "event_outbox"
+
+    id: Mapped[str] = mapped_column(sa.String(36), primary_key=True)  # the envelope's event_id
+    topic: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    event_key: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    ordering_key: Mapped[str] = mapped_column(sa.Text, nullable=False)
+    envelope: Mapped[dict] = mapped_column(sa.JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), nullable=False)
+    published_at: Mapped[Optional[datetime]] = mapped_column(sa.DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    last_error: Mapped[Optional[str]] = mapped_column(sa.Text, nullable=True)
+
+    __table_args__ = (sa.UniqueConstraint("topic", "event_key", name="uq_event_outbox_topic_key"),)
 
 
 # ---------------------------------------------------------------------------

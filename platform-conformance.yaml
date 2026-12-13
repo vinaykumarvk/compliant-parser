@@ -80,7 +80,9 @@ audit:
   action:
     method: POST
     path: /api/v1/cases/
-    body: { case_type: Petition, police_station_id: kit-ps-s011, brief_facts: "Conformance kit audit probe." }
+    # An explicit petition number: the generated one would carry the fixture's station code KITS011, which IQW's
+    # petition-number format (PET/<letters>/YYYY/NNNN) rejects.
+    body: { case_type: Petition, petition_no: PET/KIT/2026/0001, police_station_id: kit-ps-s011, brief_facts: "Conformance kit audit probe." }
     roles: [SHO]
     nodes: [ap.d01.s011]
   denied:

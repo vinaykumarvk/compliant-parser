@@ -633,6 +633,60 @@ async def _migration_station_node_path(conn: AsyncConnection) -> None:
             )
         await conn.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_parse_records_node_path ON parse_records(node_path)"))
 
+
+async def _migration_event_outbox(conn: AsyncConnection) -> None:
+    """ADR-006 P6-05 (D-P6-5): the transactional outbox. Platform events (audit.event.v1) are inserted in the same
+    transaction as the audit row they describe; the relay (event_outbox.py) publishes committed rows to Pub/Sub."""
+    if conn.dialect.name == "postgresql":
+        json_type, ts_type = "JSONB", "TIMESTAMP WITH TIME ZONE"
+    else:
+        json_type, ts_type = "JSON", "TIMESTAMP"
+    await conn.execute(
+        sa.text(
+            "CREATE TABLE IF NOT EXISTS event_outbox ("
+            "id VARCHAR(36) PRIMARY KEY, "
+            "topic TEXT NOT NULL, "
+            "event_key TEXT NOT NULL, "
+            "ordering_key TEXT NOT NULL, "
+            f"envelope {json_type} NOT NULL, "
+            f"created_at {ts_type} NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            f"published_at {ts_type} NULL, "
+            "attempts INTEGER NOT NULL DEFAULT 0, "
+            "last_error TEXT NULL, "
+            "CONSTRAINT uq_event_outbox_topic_key UNIQUE (topic, event_key))"
+        )
+    )
+    if conn.dialect.name == "postgresql":
+        await conn.execute(
+            sa.text(
+                "CREATE INDEX IF NOT EXISTS ix_event_outbox_pending ON event_outbox (created_at, id) "
+                "WHERE published_at IS NULL"
+            )
+        )
+    else:
+        await conn.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_event_outbox_pending ON event_outbox (published_at, created_at)"))
+
+
+async def _migration_audit_action_read(conn: AsyncConnection) -> None:
+    """ADR-006 P6-05 (D-P6-5): audit_logs.action_type accepts 'Read' (reads of a complaint's personal details and
+    denied reads are audited). The non-native enum's CHECK constraint is rebuilt from models.ActionTypeEnum."""
+    if conn.dialect.name != "postgresql" or not await _table_exists(conn, "audit_logs"):
+        return  # SQLite databases are created from the models, which already list Read
+    from models import ActionTypeEnum
+
+    rows = await conn.execute(
+        sa.text(
+            "SELECT conname FROM pg_constraint WHERE conrelid = 'audit_logs'::regclass AND contype = 'c' "
+            "AND pg_get_constraintdef(oid) ILIKE '%action_type%'"
+        )
+    )
+    for (name,) in rows.fetchall():
+        await conn.execute(sa.text(f'ALTER TABLE audit_logs DROP CONSTRAINT IF EXISTS "{name}"'))
+    values = ", ".join("'" + member.name + "'" for member in ActionTypeEnum)
+    await conn.execute(
+        sa.text(f"ALTER TABLE audit_logs ADD CONSTRAINT actiontypeenum CHECK (action_type IN ({values}))")
+    )
+
 MIGRATIONS: list[tuple[str, Migration]] = [
     ("20260504_001_parse_record_object_storage", _migration_parse_record_object_storage),
     ("20260504_002_case_document_object_storage", _migration_case_document_object_storage),
@@ -655,6 +709,8 @@ MIGRATIONS: list[tuple[str, Migration]] = [
     ("20260507_001_section_recommendation_enhanced_fields", _migration_section_recommendation_enhanced_fields),
     ("20261213_001_platform_profiles", _migration_platform_profiles),
     ("20261213_002_station_node_path", _migration_station_node_path),
+    ("20261213_003_event_outbox", _migration_event_outbox),
+    ("20261213_004_audit_action_read", _migration_audit_action_read),
 ]
 
 

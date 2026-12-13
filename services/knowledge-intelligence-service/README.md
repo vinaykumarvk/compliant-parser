@@ -26,7 +26,7 @@ KIS_AUTO_MIGRATE=true
 KIS_REQUIRE_DATABASE=true
 ```
 
-The existing Cloud Run deployment uses Secret Manager secret `police-kb-database-url` as `DATABASE_URL`, which points to `police_kb` on `policing-apps:asia-southeast1:policing-db-v2` using DB user `puda`. KIS accepts either `KIS_DATABASE_URL` or `DATABASE_URL`; `postgresql://` and `postgres://` URLs are normalized to `postgresql+asyncpg://` at startup.
+KIS reads its database only from `KIS_DATABASE_URL` (ADR-006 D-P6-5): there is no fallback to the host application's database settings, and KIS refuses to start when `KIS_DATABASE_URL` is not set. In Cloud Run it is sourced from Secret Manager secret `police-kb-database-url`, which points to `police_kb` using DB user `puda`. `postgresql://` and `postgres://` URLs are normalized to `postgresql+asyncpg://` at startup.
 
 Use `KIS_DATABASE_URL=postgresql+asyncpg://...` when running through a local Cloud SQL proxy or local Postgres.
 
