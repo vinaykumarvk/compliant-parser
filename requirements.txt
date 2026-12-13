@@ -22,4 +22,6 @@ opentelemetry-sdk==1.41.1
 opentelemetry-exporter-otlp-proto-http==1.41.1
 opentelemetry-instrumentation-fastapi==0.62b1
 opentelemetry-instrumentation-httpx==0.62b1
+# imported by opentelemetry-instrumentation-httpx at startup (outbound trace context)
+httpx==0.28.1
 opentelemetry-instrumentation-urllib==0.62b1
