@@ -1051,6 +1051,10 @@ app.include_router(v1_router)
 from audit import AuditMiddleware  # noqa: E402
 app.add_middleware(AuditMiddleware)
 
+# ADR-006 D-P2-5: the old host redirects UI requests to the one URL when PLATFORM_EDGE_ORIGIN is set.
+from edge_redirect import EdgeRedirectMiddleware  # noqa: E402
+app.add_middleware(EdgeRedirectMiddleware)
+
 _CORS_ORIGINS = [
     origin.strip()
     for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")

@@ -757,6 +757,10 @@ MIGRATIONS: list[tuple[str, Migration]] = [
 async def apply_schema_migrations(engine: AsyncEngine) -> None:
     """Apply idempotent schema migrations and record completed versions."""
     async with engine.begin() as conn:
+        if conn.dialect.name == "postgresql":
+            # Instances that start together (Cloud Run scale-out, a new revision) apply migrations one at a time: the
+            # second waits here, then finds every version recorded instead of racing on schema_migrations.
+            await conn.execute(sa.text("SELECT pg_advisory_xact_lock(hashtext('iqw.schema_migrations'))"))
         await conn.execute(
             sa.text(
                 "CREATE TABLE IF NOT EXISTS schema_migrations ("
